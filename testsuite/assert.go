@@ -99,7 +99,7 @@ func AssertContactInFlow(t *testing.T, rt *runtime.Runtime, contact *testdb.Cont
 
 	// check flow of the waiting session and contact is correct
 	assertdb.Query(t, rt.DB, `SELECT current_flow_uuid::text FROM flows_flowsession WHERE contact_uuid = $1 AND status = 'W'`, contact.UUID).Returns(string(flow.UUID))
-	assertdb.Query(t, rt.DB, `SELECT current_flow_id FROM contacts_contact WHERE id = $1`, contact.ID).Returns(int64(flow.ID))
+	assertdb.Query(t, rt.DB, `SELECT current_flow_uuid::text FROM contacts_contact WHERE id = $1`, contact.ID).Returns(string(flow.UUID))
 }
 
 func AssertContactFires(t *testing.T, rt *runtime.Runtime, contactID models.ContactID, expected map[string]time.Time) {
@@ -117,19 +117,6 @@ func AssertContactFires(t *testing.T, rt *runtime.Runtime, contactID models.Cont
 			key += ":" + string(f.SessionUUID)
 		}
 		actual[key] = f.FireOn
-	}
-
-	assert.Equal(t, expected, actual)
-}
-
-func AssertDailyCounts(t *testing.T, rt *runtime.Runtime, org *testdb.Org, expected map[string]int) {
-	var counts []models.DailyCount
-	err := rt.DB.Select(&counts, `SELECT day, scope, SUM(count) AS count FROM orgs_dailycount WHERE org_id = $1 GROUP BY day, scope`, org.ID)
-	require.NoError(t, err)
-
-	actual := make(map[string]int, len(counts))
-	for _, count := range counts {
-		actual[fmt.Sprintf("%s/%s", count.Day.String(), count.Scope)] = int(count.Count)
 	}
 
 	assert.Equal(t, expected, actual)

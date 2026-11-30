@@ -28,12 +28,17 @@ const (
 	TallyMsgs = "msgs"
 
 	// TallyCalls prefixes the daily counts of calls with a channel, by direction, e.g. calls/out@2026-11-03. Each call
-	// is counted once when it's created, whether or not it's answered, and retrying it doesn't count it again.
+	// is counted once when it's created, whether or not it's answered, and retrying it doesn't count it again. The
+	// minutes of calls are added up the same way, e.g. calls/mins:out@2026-11-03, with each call's rounded up.
 	TallyCalls = "calls"
 
 	// TallyContactsNew prefixes the daily counts of contacts created, by how they came to exist, e.g.
 	// contacts/new:inbound@2026-11-03. Deleting a contact doesn't reduce them.
 	TallyContactsNew = "contacts/new"
+
+	// TallyTickets prefixes the daily counts of ticket activity, e.g. tickets/opened:<topic>@2026-11-03. See
+	// TicketOpenedTallies, TicketAssignedTallies and RecordTicketReply for what's counted.
+	TallyTickets = "tickets"
 
 	// TallyLLMs prefixes the daily usage tallies which LLM services can record, e.g. llms/foo/tokens:in@2026-11-02
 	TallyLLMs = "llms"
@@ -52,6 +57,9 @@ var tallyRetention = map[tallyOwner]map[string]time.Duration{
 	},
 	tallyOwnerChannel: {
 		"": 400 * 24 * time.Hour, // e.g. text:in@2026-11-03
+	},
+	tallyOwnerArticle: {
+		"": 90 * 24 * time.Hour, // e.g. views@2026-11-03
 	},
 }
 
@@ -94,6 +102,19 @@ func FlowSegmentTallyScope(exitUUID flows.ExitUUID, destUUID core.NodeUUID) stri
 	return "segment:" + base64.RawURLEncoding.EncodeToString(append(exit[:], dest[:]...))
 }
 
+// FlowNodeTallyScope returns the scope of the tally which counts the active and waiting runs currently at the given
+// node, which is the raw bytes of its UUID encoded as unpadded base64url, like segment scopes
+func FlowNodeTallyScope(nodeUUID core.NodeUUID) string {
+	node := uuid.MustParse(string(nodeUUID))
+	return "node:" + base64.RawURLEncoding.EncodeToString(node[:])
+}
+
+// FlowStatusTallyScope returns the scope of the tally which counts the runs with the given status. Exited runs are
+// never removed from it, even when they're deleted.
+func FlowStatusTallyScope(status RunStatus) string {
+	return "status:" + string(status)
+}
+
 // FlowMsgsInTallies gets the tally amounts which count an incoming message handled by the given flow at the given time,
 // by its UTC hour of day and its UTC day
 func FlowMsgsInTallies(flowID FlowID, t time.Time) map[string]int64 {
@@ -111,17 +132,20 @@ const (
 	tallyOwnerOrg     tallyOwner = 'O'
 	tallyOwnerFlow    tallyOwner = 'F'
 	tallyOwnerChannel tallyOwner = 'C'
+	tallyOwnerArticle tallyOwner = 'A'
 )
 
 // parseTallyField parses a tally field into its owner type, owner id and scope. Fields are <owner><id>|<scope>, where
-// owner is O for an org tally, F for a flow tally or C for a channel tally, e.g. O123|msgs/text:in@2026-11-03,
-// F45|segment:Qq9uGVPvT9mCMvICo-oCKx1PJbLGSEbMgRa-Dsa200o or C67|text:in@2026-11-03.
+// owner is O for an org tally, F for a flow tally, C for a channel tally or A for a help site article tally, e.g.
+// O123|msgs/text:in@2026-11-03, F45|segment:Qq9uGVPvT9mCMvICo-oCKx1PJbLGSEbMgRa-Dsa200o, C67|text:in@2026-11-03 or
+// A89|views@2026-11-03.
 func parseTallyField(field string) (tallyOwner, int64, string, error) {
 	ownerStr, scope, ok := strings.Cut(field, "|")
 	if ok && len(ownerStr) > 1 {
 		owner := tallyOwner(ownerStr[0])
 		id, err := strconv.ParseUint(ownerStr[1:], 10, 63)
-		if (owner == tallyOwnerOrg || owner == tallyOwnerFlow || owner == tallyOwnerChannel) && err == nil && id > 0 {
+		known := owner == tallyOwnerOrg || owner == tallyOwnerFlow || owner == tallyOwnerChannel || owner == tallyOwnerArticle
+		if known && err == nil && id > 0 {
 			return owner, int64(id), scope, nil
 		}
 	}
@@ -141,7 +165,7 @@ func tallyRetentionFor(owner tallyOwner, scope string) time.Duration {
 }
 
 // tallyDaySeparator is what precedes the day which a daily tally scope ends with, by owner type
-var tallyDaySeparator = map[tallyOwner]string{tallyOwnerOrg: "@", tallyOwnerFlow: ":", tallyOwnerChannel: "@"}
+var tallyDaySeparator = map[tallyOwner]string{tallyOwnerOrg: "@", tallyOwnerFlow: ":", tallyOwnerChannel: "@", tallyOwnerArticle: "@"}
 
 // tallyDay returns the day which a daily tally scope ends with, or the given default if the scope isn't a daily one.
 // Expiries are counted from it so that they don't depend on when a tally happens to be written.
@@ -188,23 +212,24 @@ type tallyTable struct {
 	sqlDeleteZero string
 }
 
-func newTallyTable(table, ownerCol, ownerTable string) *tallyTable {
+// ownerActive is the condition on the owner table, aliased as o, which an owner must meet for its tallies to be written
+func newTallyTable(table, ownerCol, ownerTable, ownerActive string) *tallyTable {
 	return &tallyTable{
 		// expiry is set by every write so that an undated tally's is extended by each one
 		sqlUpsert: fmt.Sprintf(`
 INSERT INTO %[1]s AS t (%[2]s, scope, count, expires_on)
      SELECT u.owner_id, u.scope, u.count, u.expires_on
        FROM unnest($1::bigint[], $2::text[], $3::bigint[], $4::date[]) AS u(owner_id, scope, count, expires_on)
-       JOIN %[3]s o ON o.id = u.owner_id AND o.is_active
+       JOIN %[3]s o ON o.id = u.owner_id AND %[4]s
    ORDER BY u.owner_id, u.scope
-ON CONFLICT (%[2]s, scope) DO UPDATE SET count = t.count + excluded.count, expires_on = excluded.expires_on`, table, ownerCol, ownerTable),
+ON CONFLICT (%[2]s, scope) DO UPDATE SET count = t.count + excluded.count, expires_on = excluded.expires_on`, table, ownerCol, ownerTable, ownerActive),
 
 		// a separate statement because a data-modifying CTE can't safely delete rows which the same statement's upsert
 		// modified
 		sqlDeleteZero: fmt.Sprintf(`
 DELETE FROM %[1]s t
       USING unnest($1::bigint[], $2::text[]) AS u(owner_id, scope), %[3]s o
-      WHERE t.%[2]s = u.owner_id AND t.scope = u.scope AND t.count = 0 AND o.id = t.%[2]s AND o.is_active`, table, ownerCol, ownerTable),
+      WHERE t.%[2]s = u.owner_id AND t.scope = u.scope AND t.count = 0 AND o.id = t.%[2]s AND %[4]s`, table, ownerCol, ownerTable, ownerActive),
 	}
 }
 
@@ -213,9 +238,10 @@ var tallyTables = []struct {
 	owner tallyOwner
 	table *tallyTable
 }{
-	{tallyOwnerOrg, newTallyTable("orgs_orgtally", "org_id", "orgs_org")},
-	{tallyOwnerFlow, newTallyTable("flows_flowtally", "flow_id", "flows_flow")},
-	{tallyOwnerChannel, newTallyTable("channels_channeltally", "channel_id", "channels_channel")},
+	{tallyOwnerOrg, newTallyTable("orgs_orgtally", "org_id", "orgs_org", "o.deleted_on IS NULL")},
+	{tallyOwnerFlow, newTallyTable("flows_flowtally", "flow_id", "flows_flow", "o.is_active")},
+	{tallyOwnerChannel, newTallyTable("channels_channeltally", "channel_id", "channels_channel", "o.is_active")},
+	{tallyOwnerArticle, newTallyTable("knowledge_articletally", "article_id", "knowledge_article", "o.is_active")},
 }
 
 // tallyRows are the amounts to write to a tally table

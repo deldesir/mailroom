@@ -16,6 +16,7 @@ import (
 	"github.com/nyaruka/goflow/core"
 	"github.com/nyaruka/goflow/core/events"
 	"github.com/nyaruka/goflow/flows"
+	"github.com/nyaruka/goflow/flows/modifiers"
 	"github.com/nyaruka/goflow/flows/resumes"
 	"github.com/nyaruka/goflow/flows/triggers"
 	"github.com/nyaruka/goflow/test"
@@ -426,6 +427,56 @@ func TestBulkCommitPublishesFlowActivity(t *testing.T) {
 	assert.Empty(t, testsuite.CentrifugoHistory(t, rt, otherSocket))
 }
 
+func TestBulkCommitPublishesTicketsChanged(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+
+	oa, err := models.GetOrgAssets(ctx, rt, testdb.Org1.ID)
+	require.NoError(t, err)
+
+	vc := rt.VK.Get()
+	defer vc.Close()
+
+	// someone has the tickets page open
+	socket := models.OrgTicketsSocket(oa.Org().UUID())
+	_, err = vc.Do("SET", centrifugo.SubscriptionKey(socket), "1")
+	require.NoError(t, err)
+
+	topic := oa.SessionAssets().Topics().Get(testdb.DefaultTopic.UUID)
+
+	// a change that touches no ticket publishes nothing
+	scenes, err := runner.CreateScenes(ctx, rt, oa, []models.ContactID{testdb.Bob.ID}, nil)
+	require.NoError(t, err)
+	require.NoError(t, scenes[0].ApplyModifier(ctx, rt, oa, modifiers.NewName("Robert"), testdb.Admin.ID, ""))
+	require.NoError(t, runner.BulkCommit(ctx, rt, oa, scenes))
+	assert.Empty(t, testsuite.CentrifugoHistory(t, rt, socket))
+
+	// opening tickets for two contacts in a single batch publishes a single tickets_changed
+	scenes, err = runner.CreateScenes(ctx, rt, oa, []models.ContactID{testdb.Bob.ID, testdb.Cat.ID}, nil)
+	require.NoError(t, err)
+	for _, scene := range scenes {
+		require.NoError(t, scene.ApplyModifier(ctx, rt, oa, modifiers.NewTicketOpen(topic, nil, ""), testdb.Admin.ID, ""))
+	}
+	require.NoError(t, runner.BulkCommit(ctx, rt, oa, scenes))
+
+	// naming both of the opened tickets
+	lastTicket := func(s *runner.Scene) core.TicketUUID {
+		tickets := s.DBContact.Tickets()
+		return tickets[len(tickets)-1].UUID
+	}
+	bobTicket, catTicket := lastTicket(scenes[0]), lastTicket(scenes[1])
+
+	sent := testsuite.CentrifugoHistory(t, rt, socket)
+	require.Len(t, sent, 1)
+
+	var event struct {
+		Type    string            `json:"type"`
+		Tickets []core.TicketUUID `json:"tickets"`
+	}
+	require.NoError(t, json.Unmarshal(sent[0], &event))
+	assert.Equal(t, "tickets_changed", event.Type)
+	assert.ElementsMatch(t, []core.TicketUUID{bobTicket, catTicket}, event.Tickets)
+}
+
 func TestSessionFailedStart(t *testing.T) {
 	ctx, rt := testsuite.Runtime(t)
 
@@ -458,9 +509,12 @@ func TestSessionFailedStart(t *testing.T) {
 	assertdb.Query(t, rt.DB, `SELECT count(*) FROM flows_flowrun WHERE flow_id = $1`, pong.ID).Returns(125)
 	assertdb.Query(t, rt.DB, `SELECT count(*) FROM flows_flowrun WHERE status = 'F' AND exited_on IS NOT NULL`).Returns(250)
 
+	assertFlowStatusTallies(t, rt, ping.ID, map[models.RunStatus]int{"F": 125})
+	assertFlowStatusTallies(t, rt, pong.ID, map[models.RunStatus]int{"F": 125})
+
 	// check the contact
-	assertdb.Query(t, rt.DB, `SELECT current_session_uuid, current_flow_id FROM contacts_contact WHERE id = $1`, testdb.Ann.ID).Columns(map[string]any{
-		"current_session_uuid": nil, "current_flow_id": nil,
+	assertdb.Query(t, rt.DB, `SELECT current_session_uuid, current_flow_uuid FROM contacts_contact WHERE id = $1`, testdb.Ann.ID).Columns(map[string]any{
+		"current_session_uuid": nil, "current_flow_uuid": nil,
 	})
 
 	assert.Equal(t, []string{"failure"}, testsuite.GetHistoryEventTypes(t, rt, false, time.Time{})[testdb.Ann.UUID])
@@ -486,10 +540,8 @@ func TestFlowStats(t *testing.T) {
 	// should have no result counts yet
 	assertdb.Query(t, rt.DB, "SELECT count(*) FROM flows_flowresultcount").Returns(0)
 
-	assertFlowActivityCounts(t, rt, flow.ID, map[string]any{
-		"node:072b95b3-61c3-4e0e-8dd1-eb7481083f94": 3,
-		"status:W": 3,
-	})
+	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{"072b95b3-61c3-4e0e-8dd1-eb7481083f94": 3})
+	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"W": 3})
 	assertFlowSegmentTallies(t, rt, flow.ID, map[string]any{
 		"segment:X9LlNwU0TBKEJb74evCdRgcrlbNhw04OjdHrdIEIP5Q": 3,
 	})
@@ -508,11 +560,8 @@ func TestFlowStats(t *testing.T) {
 	testsuite.ResumeSession(t, rt, oa, testdb.Dan, "BLUE")
 	testsuite.ResumeSession(t, rt, oa, testdb.Cat, "teal")
 
-	assertFlowActivityCounts(t, rt, flow.ID, map[string]any{
-		"node:072b95b3-61c3-4e0e-8dd1-eb7481083f94": 1,
-		"status:C": 2,
-		"status:W": 1,
-	})
+	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{"072b95b3-61c3-4e0e-8dd1-eb7481083f94": 1})
+	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 2, "W": 1})
 	assertFlowSegmentTallies(t, rt, flow.ID, map[string]any{
 		"segment:X9LlNwU0TBKEJb74evCdRgcrlbNhw04OjdHrdIEIP5Q": 3, // "what's your fav color" -> color split
 		"segment:wC_DujaaTIebxMOzdr2m0le1DTMrWkcmgt6YSMYe_24": 2, // color split :: Blue exit -> next node
@@ -526,11 +575,8 @@ func TestFlowStats(t *testing.T) {
 
 	testsuite.ResumeSession(t, rt, oa, testdb.Cat, "azure")
 
-	assertFlowActivityCounts(t, rt, flow.ID, map[string]any{
-		"node:072b95b3-61c3-4e0e-8dd1-eb7481083f94": 1,
-		"status:C": 2,
-		"status:W": 1,
-	})
+	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{"072b95b3-61c3-4e0e-8dd1-eb7481083f94": 1})
+	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 2, "W": 1})
 	assertFlowSegmentTallies(t, rt, flow.ID, map[string]any{
 		"segment:X9LlNwU0TBKEJb74evCdRgcrlbNhw04OjdHrdIEIP5Q": 3, // "what's your fav color" -> color split
 		"segment:wC_DujaaTIebxMOzdr2m0le1DTMrWkcmgt6YSMYe_24": 2, // color split :: Blue exit -> next node
@@ -570,6 +616,21 @@ func TestFlowStats(t *testing.T) {
 	testsuite.ResumeSession(t, rt, oa, testdb.Cat, "blue")
 
 	assertFlowResultCounts(t, rt, flow.ID, map[string]int{"color/Blue": 3, "color/Other": 0})
+
+	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{})
+	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 3})
+
+	// a new session puts Ann on a node, and interrupting her takes her off it again
+	testsuite.StartSessions(t, rt, oa, []*testdb.Contact{testdb.Ann}, trig)
+
+	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{"072b95b3-61c3-4e0e-8dd1-eb7481083f94": 1})
+	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 3, "W": 1})
+
+	_, _, err = runner.InterruptWithLock(ctx, rt, oa, []models.ContactID{testdb.Ann.ID}, nil, flows.SessionStatusInterrupted)
+	require.NoError(t, err)
+
+	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{})
+	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 3, "I": 1})
 }
 
 func TestResumeSession(t *testing.T) {
@@ -772,10 +833,6 @@ func TestBroadcastWithLock(t *testing.T) {
 	assertdb.Query(t, rt.DB, `SELECT count(*) FROM flows_flowsession WHERE contact_uuid = $1 AND status = 'I'`, testdb.Bob.UUID).Returns(1)
 }
 
-func assertFlowActivityCounts(t *testing.T, rt *runtime.Runtime, flowID models.FlowID, expected map[string]any) {
-	assertdb.Query(t, rt.DB, `SELECT scope, SUM(count)::int FROM flows_flowactivitycount WHERE flow_id = $1 GROUP BY scope`, flowID).Map(expected)
-}
-
 func assertFlowSegmentTallies(t *testing.T, rt *runtime.Runtime, flowID models.FlowID, expected map[string]any) {
 	vc := rt.VK.Get()
 	defer vc.Close()
@@ -784,6 +841,38 @@ func assertFlowSegmentTallies(t *testing.T, rt *runtime.Runtime, flowID models.F
 	require.NoError(t, err)
 
 	assertdb.Query(t, rt.DB, `SELECT scope, count FROM flows_flowtally WHERE flow_id = $1 AND scope LIKE 'segment:%'`, flowID).Map(expected)
+}
+
+// assertFlowNodeTallies flushes tallies and asserts the flow's node tallies by node UUID
+func assertFlowNodeTallies(t *testing.T, rt *runtime.Runtime, flowID models.FlowID, expected map[core.NodeUUID]int) {
+	vc := rt.VK.Get()
+	defer vc.Close()
+
+	_, err := rt.Tallies.Flush(t.Context(), vc, models.NewTallyStore(rt.DB, rt.Tallies.KeyBase()), 100)
+	require.NoError(t, err)
+
+	expectedByScope := make(map[string]any, len(expected))
+	for node, count := range expected {
+		expectedByScope[models.FlowNodeTallyScope(node)] = int64(count)
+	}
+
+	assertdb.Query(t, rt.DB, `SELECT scope, count FROM flows_flowtally WHERE flow_id = $1 AND scope LIKE 'node:%'`, flowID).Map(expectedByScope)
+}
+
+// assertFlowStatusTallies flushes tallies and asserts the flow's status tallies by run status
+func assertFlowStatusTallies(t *testing.T, rt *runtime.Runtime, flowID models.FlowID, expected map[models.RunStatus]int) {
+	vc := rt.VK.Get()
+	defer vc.Close()
+
+	_, err := rt.Tallies.Flush(t.Context(), vc, models.NewTallyStore(rt.DB, rt.Tallies.KeyBase()), 100)
+	require.NoError(t, err)
+
+	expectedByScope := make(map[string]any, len(expected))
+	for status, count := range expected {
+		expectedByScope[models.FlowStatusTallyScope(status)] = int64(count)
+	}
+
+	assertdb.Query(t, rt.DB, `SELECT scope, count FROM flows_flowtally WHERE flow_id = $1 AND scope LIKE 'status:%'`, flowID).Map(expectedByScope)
 }
 
 func assertFlowResultCounts(t *testing.T, rt *runtime.Runtime, flowID models.FlowID, expected map[string]int) {

@@ -1,3 +1,92 @@
+## v26.3.167 (2026-11-30)
+ * Also write webhook call logs to DynamoDB
+ * Update test database dump
+
+## v26.3.166 (2026-11-30)
+ * Use deleted_on to tell whether a workspace is active
+ * Record a relayer sync even when its request context has been canceled
+
+## v26.3.165 (2026-11-26)
+ * Return query errors from contact search for non-integer ids and unknown sorts
+ * Update test database dump
+
+## v26.3.164 (2026-11-25)
+ * Write airtime transfer logs to DynamoDB instead of request_logs_httplog
+ * Regenerate test database dump without api_apitoken.is_active
+ * Regenerate test database dump without channels_syncevent
+
+## v26.3.163 (2026-11-24)
+ * Stop writing Android syncs as SyncEvent rows (#1424)
+ * Interrupt IVR sessions when the contact hangs up mid-flow (#1426)
+
+## v26.3.162 (2026-11-24)
+ * Add templates services to sync channel templates from their providers
+
+## v26.3.161 (2026-11-24)
+ * Add each Android sync to its channel's sync history in DynamoDB, keyed under the channel's cha# partition
+
+## v26.3.160 (2026-11-24)
+ * Record each Android channel's latest sync in sync_state.android
+ * Update test database dump to drop orgs_org.is_flagged
+
+## v26.3.159 (2026-11-24)
+ * Read org metrics from the readonly database
+ * Update test database dump
+ * Only sweep pending, failed and stuck knowledge sources
+
+## v26.3.158 (2026-11-23)
+ * Let channel interrupts say why the channel's messages are failed
+
+## v26.3.157 (2026-11-23)
+ * Stop running flows for suspended workspaces
+ * Update phonenumbers to v2.1.0
+ * Regenerate test database dump without orgs_org.is_flagged
+
+## v26.3.156 (2026-11-23)
+ * Use v7 UUIDs for flow starts
+
+## v26.3.155 (2026-11-20)
+ * Discard database connections that get read-only errors
+ * Claim contact fires in a transaction before queuing their tasks
+ * Run CI against PostgreSQL 18 and regenerate the test database dump with pg_dump 18
+
+## v26.3.154 (2026-11-19)
+ * Publish tickets_changed events to an org tickets socket channel from each ticket handler
+ * Don't send flow emails or make outgoing calls for suspended workspaces
+
+## v26.3.153 (2026-11-19)
+ * Flush help site article tallies to knowledge_articletally
+
+## v26.3.152 (2026-11-19)
+ * Stop writing ticket daily counts
+
+## v26.3.151 (2026-11-19)
+ * Tally ticket openings by opened_on, assignments, replies and response times
+ * Stop writing contacts_contact.current_flow_id
+
+## v26.3.150 (2026-11-18)
+ * Read contacts_contact.current_flow_uuid instead of current_flow_id and resolve current flow IDs for indexing with one batched query
+ * Regenerate test dump without legacy org status columns
+
+## v26.3.149 (2026-11-18)
+ * Write contacts_contact.current_flow_uuid alongside current_flow_id
+ * Regenerate test dump for new org status fields and constraint
+
+## v26.3.148 (2026-11-18)
+ * Tally the runs in each status of each flow
+
+## v26.3.147 (2026-11-17)
+ * Read org status instead of is_suspended
+ * Update test database dump for latest schema
+
+## v26.3.146 (2026-11-16)
+ * Tally call minutes by org and channel
+ * Lock the contact when handling IVR callbacks, loading it from the primary database
+ * Mark calls failed when the contact lock can't be taken and don't lock for status updates
+
+## v26.3.145 (2026-11-16)
+ * Tally the runs at each flow node
+
 ## v26.3.144 (2026-11-13)
  * Tally calls by org, channel and direction
 

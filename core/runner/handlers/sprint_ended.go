@@ -32,6 +32,15 @@ func handleSprintEnded(ctx context.Context, rt *runtime.Runtime, oa *models.OrgA
 
 	slog.Debug("sprint ended", "contact", scene.ContactUUID(), "session", scene.SessionUUID())
 
+	// computed before the session is compacted below, from the nodes and statuses that runs had before this sprint, if
+	// resumed
+	if amounts := models.FlowNodeTallies(scene.Session.Runs(), scene.PriorRunNodes); len(amounts) > 0 {
+		scene.AttachPostCommitHook(hooks.IncrementTallies, amounts)
+	}
+	if amounts := models.FlowStatusTallies(scene.Session.Runs(), scene.PriorRunStatuses); len(amounts) > 0 {
+		scene.AttachPostCommitHook(hooks.IncrementTallies, amounts)
+	}
+
 	if !event.Resumed {
 		runs := make([]*models.FlowRun, len(scene.Session.Runs()))
 
@@ -101,10 +110,15 @@ func handleSprintEnded(ctx context.Context, rt *runtime.Runtime, oa *models.OrgA
 		currentFlowChanged = changed
 
 		if event.Contact.CurrentSessionUUID() != waitingSessionUUID || currentFlowChanged {
+			var waitingFlowUUID null.String
+			if waitingFlow != nil {
+				waitingFlowUUID = null.String(waitingFlow.UUID())
+			}
+
 			scene.AttachPreCommitHook(hooks.UpdateContactSession, hooks.CurrentSessionUpdate{
 				ID:                 scene.ContactID(),
 				CurrentSessionUUID: null.String(waitingSessionUUID),
-				CurrentFlowID:      scene.DBContact.CurrentFlowID(),
+				CurrentFlowUUID:    waitingFlowUUID,
 			})
 		}
 	}

@@ -32,6 +32,8 @@ type ContactFire struct {
 	FireOn      time.Time       `db:"fire_on"`
 	SessionUUID null.String     `db:"session_uuid"`
 	SprintUUID  null.String     `db:"sprint_uuid"` // set for wait expirations and timeouts
+
+	OrgSuspended bool `db:"org_suspended"` // only set when loaded as due
 }
 
 func newContactFire(orgID OrgID, contactID ContactID, typ ContactFireType, scope string, fireOn time.Time, sessionUUID core.SessionUUID, sprintUUID flows.SprintUUID) *ContactFire {
@@ -60,10 +62,11 @@ func NewContactFireForTicketClose(orgID OrgID, contactID ContactID, ticketUUID c
 }
 
 const sqlSelectDueContactFires = `
-  SELECT id, org_id, contact_id, fire_type, scope, session_uuid, sprint_uuid, fire_on
-    FROM contacts_contactfire
-   WHERE fire_on < NOW()
-ORDER BY fire_on ASC
+  SELECT f.id, f.org_id, f.contact_id, f.fire_type, f.scope, f.session_uuid, f.sprint_uuid, f.fire_on, o.status = 'S' AS org_suspended
+    FROM contacts_contactfire f
+    JOIN orgs_org o ON o.id = f.org_id
+   WHERE f.fire_on < NOW()
+ORDER BY f.fire_on ASC
    LIMIT $1`
 
 // LoadDueContactfires returns up to 10,000 contact fires that are due to be fired.
@@ -87,19 +90,32 @@ func LoadDueContactfires(ctx context.Context, rt *runtime.Runtime, limit int) ([
 	return fires, nil
 }
 
-// DeleteContactFires deletes the given contact fires
-func DeleteContactFires(ctx context.Context, rt *runtime.Runtime, fires []*ContactFire) error {
+// DeleteContactFires deletes the given contact fires and returns those which were actually deleted, so that a caller
+// doing this in a transaction can treat it as claiming them.
+func DeleteContactFires(ctx context.Context, db DBorTx, fires []*ContactFire) ([]*ContactFire, error) {
 	ids := make([]ContactFireID, len(fires))
 	for i, f := range fires {
 		ids[i] = f.ID
 	}
 
-	_, err := rt.DB.ExecContext(ctx, `DELETE FROM contacts_contactfire WHERE id = ANY($1)`, pq.Array(ids))
-	if err != nil {
-		return fmt.Errorf("error deleting contact fires: %w", err)
+	var deletedIDs []ContactFireID
+	if err := db.SelectContext(ctx, &deletedIDs, `DELETE FROM contacts_contactfire WHERE id = ANY($1) RETURNING id`, pq.Array(ids)); err != nil {
+		return nil, fmt.Errorf("error deleting contact fires: %w", err)
 	}
 
-	return nil
+	wasDeleted := make(map[ContactFireID]bool, len(deletedIDs))
+	for _, id := range deletedIDs {
+		wasDeleted[id] = true
+	}
+
+	deleted := make([]*ContactFire, 0, len(deletedIDs))
+	for _, f := range fires {
+		if wasDeleted[f.ID] {
+			deleted = append(deleted, f)
+		}
+	}
+
+	return deleted, nil
 }
 
 // DeleteSessionFires deletes session wait/timeout fires for the given contacts

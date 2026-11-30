@@ -54,21 +54,30 @@ func TestTickets(t *testing.T) {
 	assert.Equal(t, testdb.DefaultTopic.ID, ticket1.TopicID)
 	assert.Equal(t, testdb.Admin.ID, ticket1.AssigneeID)
 
-	err := models.InsertTickets(ctx, rt.DB, oa, []*models.Ticket{ticket1, ticket2, ticket3})
+	err := models.InsertTickets(ctx, rt.DB, []*models.Ticket{ticket1, ticket2, ticket3})
 	assert.NoError(t, err)
 
 	// check all tickets were created
 	assertdb.Query(t, rt.DB, `SELECT count(*) FROM tickets_ticket WHERE status = 'O' AND closed_on IS NULL`).Returns(3)
 
-	// check counts were added
-	today := time.Now().In(oa.Env().Timezone()).Format("2006-01-02")
-	testsuite.AssertDailyCounts(t, rt, testdb.Org1, map[string]int{
-		today + "/tickets:opened:10000": 1,
-		today + "/tickets:opened:10001": 1,
-		today + "/tickets:opened:10002": 1,
-		today + "/tickets:assigned:0:3": 2,
-	})
-	testsuite.AssertDailyCounts(t, rt, testdb.Org2, map[string]int{})
+	// opened_on is set from the database, and dates the tallies of the tickets being opened
+	assert.False(t, ticket1.OpenedOn.IsZero())
+	assertdb.Query(t, rt.DB, `SELECT opened_on FROM tickets_ticket WHERE id = $1`, ticket1.ID).Returns(ticket1.OpenedOn)
+
+	ticket1.OpenedOn = time.Date(2026, 11, 18, 23, 30, 0, 0, time.UTC)
+	ticket2.OpenedOn = time.Date(2026, 11, 19, 0, 30, 0, 0, time.UTC)
+	ticket3.OpenedOn = time.Date(2026, 11, 19, 1, 30, 0, 0, time.UTC)
+
+	assert.Equal(t, map[string]int64{
+		"O1|tickets/opened:10000@2026-11-18": 1,
+		"O1|tickets/opened:10001@2026-11-19": 1,
+		"O1|tickets/opened:10002@2026-11-19": 1,
+		"O1|tickets/assigned:3@2026-11-18":   1,
+		"O1|tickets/assigned:3@2026-11-19":   1,
+	}, models.TicketOpenedTallies(oa, []*models.Ticket{ticket1, ticket2, ticket3}))
+
+	day := time.Date(2026, 11, 18, 23, 30, 0, 0, time.UTC)
+	assert.Equal(t, map[string]int64{"O1|tickets/assigned:3@2026-11-18": 1}, models.TicketAssignedTallies(testdb.Org1.ID, testdb.Admin.ID, day))
 }
 
 func TestUpdateTicketLastActivity(t *testing.T) {
@@ -141,8 +150,14 @@ func TestTicketRecordReply(t *testing.T) {
 
 	modelTicket := ticket.Load(t, rt, testdb.Org1)
 
-	err = models.RecordTicketReply(ctx, rt.DB, oa, modelTicket, testdb.Agent.ID, repliedOn)
+	tallies, err := models.RecordTicketReply(ctx, rt.DB, oa, modelTicket, testdb.Agent.ID, repliedOn)
 	assert.NoError(t, err)
+	assert.Equal(t, map[string]int64{
+		"O1|tickets/teamreplies:10001@2022-05-18": 1,
+		"O1|tickets/userreplies:5@2022-05-18":     1,
+		"O1|tickets/resptime:total@2022-05-17":    88740,
+		"O1|tickets/resptime:count@2022-05-17":    1,
+	}, tallies)
 
 	// in-memory ticket is updated
 	assert.Equal(t, repliedOn, *modelTicket.RepliedOn)
@@ -155,21 +170,15 @@ func TestTicketRecordReply(t *testing.T) {
 	assertdb.Query(t, rt.DB, `SELECT replied_on FROM tickets_ticket WHERE id = $1`, ticket.ID).Returns(repliedOn)
 	assertdb.Query(t, rt.DB, `SELECT last_activity_on FROM tickets_ticket WHERE id = $1`, ticket.ID).Returns(repliedOn)
 
-	// check counts were added
-	openYmd := openedOn.In(oa.Env().Timezone()).Format("2006-01-02")
-	replyYmd := repliedOn.In(oa.Env().Timezone()).Format("2006-01-02")
-	testsuite.AssertDailyCounts(t, rt, testdb.Org1, map[string]int{
-		replyYmd + "/msgs:ticketreplies:10001:5": 1,
-		openYmd + "/ticketresptime:total":        88740,
-		openYmd + "/ticketresptime:count":        1,
-	})
-	testsuite.AssertDailyCounts(t, rt, testdb.Org2, map[string]int{})
-
 	repliedAgainOn := time.Date(2022, 5, 18, 15, 5, 0, 0, time.UTC)
 
 	// if we call it again, it won't change replied_on again but it will update last_activity_on
-	err = models.RecordTicketReply(ctx, rt.DB, oa, modelTicket, testdb.Agent.ID, repliedAgainOn)
+	tallies, err = models.RecordTicketReply(ctx, rt.DB, oa, modelTicket, testdb.Agent.ID, repliedAgainOn)
 	assert.NoError(t, err)
+	assert.Equal(t, map[string]int64{
+		"O1|tickets/teamreplies:10001@2022-05-18": 1,
+		"O1|tickets/userreplies:5@2022-05-18":     1,
+	}, tallies)
 
 	assert.Equal(t, repliedOn, *modelTicket.RepliedOn)
 	assert.Equal(t, repliedAgainOn, modelTicket.LastActivityOn)
@@ -181,9 +190,4 @@ func TestTicketRecordReply(t *testing.T) {
 	assertdb.Query(t, rt.DB, `SELECT replied_on FROM tickets_ticket WHERE id = $1`, ticket.ID).Returns(repliedOn)
 	assertdb.Query(t, rt.DB, `SELECT last_activity_on FROM tickets_ticket WHERE id = $1`, ticket.ID).Returns(repliedAgainOn)
 
-	testsuite.AssertDailyCounts(t, rt, testdb.Org1, map[string]int{
-		replyYmd + "/msgs:ticketreplies:10001:5": 2,
-		openYmd + "/ticketresptime:total":        88740,
-		openYmd + "/ticketresptime:count":        1,
-	})
 }

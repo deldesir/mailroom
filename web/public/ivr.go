@@ -16,10 +16,15 @@ import (
 	"github.com/nyaruka/goflow/flows"
 	"github.com/nyaruka/mailroom/v26/core/ivr"
 	"github.com/nyaruka/mailroom/v26/core/models"
+	"github.com/nyaruka/mailroom/v26/core/runner/clocks"
+	"github.com/nyaruka/mailroom/v26/core/tasks"
 	"github.com/nyaruka/mailroom/v26/core/tasks/ctasks"
 	"github.com/nyaruka/mailroom/v26/runtime"
 	"github.com/nyaruka/mailroom/v26/web"
 )
+
+// how long an IVR request waits for the contact lock, short enough to leave time to respond before the provider gives up
+var contactLockWait = 5 * time.Second
 
 func init() {
 	web.InternetRoute(http.MethodPost, "/ivr/c/{uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}}/handle", newIVRHandler(handleCallback, models.ChannelLogTypeIVRCallback))
@@ -94,6 +99,10 @@ func newIVRHandler(handler ivrHandlerFn, logType svclogs.Type) web.Handler {
 }
 
 func handleIncoming(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, ch *models.Channel, svc ivr.Service, r *http.Request, w http.ResponseWriter) (*models.Call, error) {
+	if oa.Org().IsSuspended() {
+		return nil, svc.WriteRejectResponse(w)
+	}
+
 	// lookup the URN of the caller
 	urn, err := svc.URNForRequest(r)
 	if err != nil {
@@ -110,6 +119,13 @@ func handleIncoming(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAsse
 	if err != nil {
 		return nil, svc.WriteErrorResponse(w, fmt.Errorf("unable to get contact by urn: %w", err))
 	}
+
+	mc, unlock, err := lockAndLoadContact(ctx, rt, oa, mc.ID())
+	if err != nil {
+		return nil, svc.WriteErrorResponse(w, err)
+	}
+	defer unlock()
+
 	cu := mc.FindURN(urn)
 
 	externalID, err := svc.CallIDForRequest(r)
@@ -160,6 +176,34 @@ func handleIncoming(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAsse
 	return call, svc.WriteEmptyResponse(w, "missed call handled")
 }
 
+// lockAndLoadContact locks the given contact, as every other path that starts or resumes sessions does, so that the
+// sessions changed by this request can't race with theirs. Otherwise a session started concurrently elsewhere can lose
+// its fires and stop being the contact's current session, leaving it waiting forever. The contact is loaded from the
+// primary database because a replica may not yet reflect the changes of the previous lock holder.
+func lockAndLoadContact(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, contactID models.ContactID) (*models.Contact, func(), error) {
+	locks, _, err := clocks.TryToLock(ctx, rt, oa, []models.ContactID{contactID}, contactLockWait)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error locking contact: %w", err)
+	}
+	if len(locks) == 0 {
+		return nil, nil, fmt.Errorf("timed out waiting for lock on contact #%d", contactID)
+	}
+
+	unlock := func() {
+		if err := clocks.Unlock(context.Background(), rt, oa, locks); err != nil {
+			slog.Error("error unlocking contact", "error", err, "contact", contactID)
+		}
+	}
+
+	mc, err := models.LoadContact(ctx, rt.DB, oa, contactID)
+	if err != nil {
+		unlock()
+		return nil, nil, fmt.Errorf("no such contact: %w", err)
+	}
+
+	return mc, unlock, nil
+}
+
 // writeGenericErrorResponse is just a small utility method to write out a simple JSON error when we don't have a client yet
 func writeGenericErrorResponse(w http.ResponseWriter, err error) error {
 	return web.WriteMarshalled(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -188,11 +232,22 @@ func handleCallback(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAsse
 		return nil, fmt.Errorf("unable to load call with UUID %s: %w", request.CallUUID, err)
 	}
 
-	// load our contact
-	mc, err := models.LoadContact(ctx, rt.ReadonlyDB, oa, call.ContactID())
-	if err != nil {
-		return call, svc.WriteErrorResponse(w, fmt.Errorf("no such contact: %w", err))
+	// status updates don't lock the contact, so that a resume holding the lock can't delay our response
+	if request.Action == ivr.ActionStatus {
+		if err := ivr.HandleStatus(ctx, rt, oa, svc, call, r, w); err != nil {
+			slog.Error("error while handling IVR", "error", err, "http_request", r)
+			return call, ivr.HandleAsFailure(ctx, rt.DB, svc, call, w, err)
+		}
+		interruptHungUpSession(ctx, rt, oa, call)
+		return call, nil
 	}
+
+	mc, unlock, err := lockAndLoadContact(ctx, rt, oa, call.ContactID())
+	if err != nil {
+		return call, ivr.HandleAsFailure(ctx, rt.DB, svc, call, w, err)
+	}
+	defer unlock()
+
 	if mc.Status() != models.ContactStatusActive {
 		return call, svc.WriteErrorResponse(w, fmt.Errorf("no contact with id: %d", call.ContactID()))
 	}
@@ -224,9 +279,6 @@ func handleCallback(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAsse
 		err = ivr.StartCall(ctx, rt, svc, resumeURL, oa, ch, call, mc, urn, r, w)
 	case ivr.ActionResume:
 		err = ivr.ResumeCall(ctx, rt, resumeURL, svc, oa, ch, call, mc, urn, r, w)
-	case ivr.ActionStatus:
-		err = ivr.HandleStatus(ctx, rt, oa, svc, call, r, w)
-
 	default:
 		err = svc.WriteErrorResponse(w, fmt.Errorf("unknown action: %s", request.Action))
 	}
@@ -280,5 +332,34 @@ func handleStatus(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets
 		return call, ivr.HandleAsFailure(ctx, rt.DB, svc, call, w, err)
 	}
 
+	interruptHungUpSession(ctx, rt, oa, call)
+
 	return call, nil
+}
+
+// interruptHungUpSession queues interruption of the call's session if the call has completed while that session is
+// still waiting, i.e. the contact hung up mid-flow. Otherwise the session would wait until it expires. Failures are only
+// logged because the expiry will still end the session.
+func interruptHungUpSession(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, call *models.Call) {
+	if call.Status() != models.CallStatusCompleted || call.SessionUUID() == "" {
+		return
+	}
+
+	// most calls complete after their flow has ended, so check cheaply before queueing anything
+	current, err := models.IsCurrentSession(ctx, rt.DB, call.ContactID(), call.SessionUUID())
+	if err != nil {
+		slog.Error("error checking session of completed call", "error", err, "call", call.UUID())
+		return
+	}
+	if !current {
+		return
+	}
+
+	task := &tasks.InterruptSessionBatch{
+		Sessions: []models.SessionRef{{UUID: call.SessionUUID(), ContactID: call.ContactID()}},
+		Status:   flows.SessionStatusInterrupted,
+	}
+	if err := tasks.Queue(ctx, rt, rt.Queues.Realtime, oa.OrgID(), task, false); err != nil {
+		slog.Error("error queueing interrupt of session for completed call", "error", err, "call", call.UUID())
+	}
 }
