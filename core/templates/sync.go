@@ -74,8 +74,11 @@ func SyncChannel(ctx context.Context, rt *runtime.Runtime, channel *models.Chann
 
 	clog.End()
 
-	if _, err := rt.Dynamo.Main.Queue(clog); err != nil {
-		return 0, fmt.Errorf("error queuing templates sync channel log: %w", err)
+	// nanoRP: Dynamo (AWS) is optional/off by default — only queue the channel log when enabled
+	if rt.Dynamo.Enabled() {
+		if _, err := rt.Dynamo.Main.Queue(clog); err != nil {
+			return 0, fmt.Errorf("error queuing templates sync channel log: %w", err)
+		}
 	}
 
 	// the fetch may have used up our context, e.g. a request's deadline, but we still want to record the outcome

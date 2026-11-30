@@ -18,6 +18,11 @@ type queueWebhookLogs struct{}
 func (h *queueWebhookLogs) Order() int { return 10 }
 
 func (h *queueWebhookLogs) Execute(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, scenes map[*runner.Scene][]any) error {
+	// nanoRP: Dynamo (AWS) is optional/off by default — the logs stay in Postgres only
+	if !rt.Dynamo.Enabled() {
+		return nil
+	}
+
 	for _, args := range scenes {
 		for _, a := range args {
 			l := a.(*models.WebhookLog)

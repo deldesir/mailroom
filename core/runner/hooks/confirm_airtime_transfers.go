@@ -71,6 +71,10 @@ func queueAirtimeLog(rt *runtime.Runtime, l *models.AirtimeLog) {
 	if l == nil || (len(l.HttpLogs) == 0 && len(l.Errors) == 0) {
 		return
 	}
+	// nanoRP: Dynamo (AWS) is optional/off by default — only queue the log when enabled
+	if !rt.Dynamo.Enabled() {
+		return
+	}
 	if _, err := rt.Dynamo.Main.Queue(l); err != nil {
 		slog.Error("error queuing airtime log", "transfer", l.DynamoKey().PK, "error", err)
 	}

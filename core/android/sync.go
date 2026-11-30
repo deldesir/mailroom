@@ -189,8 +189,11 @@ func saveSync(ctx context.Context, rt *runtime.Runtime, channel *models.AndroidC
 	if err := sync.UpdateChannelSyncState(ctx, rt.DB); err != nil {
 		slog.Error("error updating channel sync state", "channel_id", channel.ID, "error", err)
 	}
-	if _, err := rt.Dynamo.Main.Queue(sync); err != nil {
-		slog.Error("error queuing android sync to writer", "channel_id", channel.ID, "error", err)
+	// nanoRP: Dynamo (AWS) is optional/off by default — the sync history is only written when enabled
+	if rt.Dynamo.Enabled() {
+		if _, err := rt.Dynamo.Main.Queue(sync); err != nil {
+			slog.Error("error queuing android sync to writer", "channel_id", channel.ID, "error", err)
+		}
 	}
 }
 
