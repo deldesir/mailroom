@@ -1,0 +1,46 @@
+#!/bin/sh
+# A stand-in for pg_restore in the fork's test job (.github/workflows/fork.yml). Not used outside it.
+#
+# The test suite builds its database with "pg_restore -h HOST -U USER -d DB --no-password", reading the dump on
+# standard input (testsuite/dbtemplate.go). Upstream writes that dump with the PostgreSQL release its own tests run
+# on, which is newer than the release nanoRP deployments run. A newer pg_restore talking to an older server sends
+# settings that server does not know, reports them as errors and exits non-zero, which the suite takes as a failed
+# restore.
+#
+# So: turn the archive into SQL with the newer client, take out those settings by name, and load the rest with
+# psql, stopping at the first error. Anything else the older server refuses is a real incompatibility between
+# upstream's schema and the deployed PostgreSQL, and fails the job on the statement that caused it.
+set -eu
+
+real=${FORK_PG_RESTORE:?set FORK_PG_RESTORE to the pg_restore that can read the dump}
+
+host='' user='' db=''
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-h) host=$2; shift 2 ;;
+		-U) user=$2; shift 2 ;;
+		-d) db=$2; shift 2 ;;
+		--no-password) shift ;;
+		*) echo "pg_restore stand-in: unexpected argument: $1" >&2; exit 64 ;;
+	esac
+done
+if [ -z "$host" ] || [ -z "$user" ] || [ -z "$db" ]; then
+	echo "pg_restore stand-in: -h, -U and -d are all required" >&2
+	exit 64
+fi
+
+sql=$(mktemp)
+trap 'rm -f "$sql"' EXIT
+
+# the archive arrives on standard input. Planner statistics are of no use to a test database, and a client that
+# can write them (PostgreSQL 18 on) would call functions an older server lacks
+if "$real" --help | grep -q -- '--no-statistics'; then
+	"$real" --no-statistics -f "$sql"
+else
+	"$real" -f "$sql"
+fi
+
+# settings a server older than the dump's does not have (transaction_timeout: PostgreSQL 17)
+sed -i -E '/^SET transaction_timeout = /d' "$sql"
+
+psql -h "$host" -U "$user" -d "$db" --no-password -X -q -v ON_ERROR_STOP=1 -f "$sql" > /dev/null
