@@ -21,6 +21,9 @@ import (
 const (
 	openTicketExists = "EXISTS (SELECT 1 FROM tickets_ticket t WHERE t.contact_id = c.id AND t.status IN ('O', 'P'))"
 	openTicketCount  = "(SELECT count(*) FROM tickets_ticket t WHERE t.contact_id = c.id AND t.status IN ('O', 'P'))"
+
+	currentFlowExists = "EXISTS (SELECT 1 FROM flows_flow f WHERE f.uuid = c.current_flow_uuid AND f.org_id = c.org_id)"
+	currentFlowIs     = "EXISTS (SELECT 1 FROM flows_flow f WHERE f.uuid = c.current_flow_uuid AND f.org_id = c.org_id AND f.id = %s)"
 )
 
 // SQLConverter converts contactql queries and sorts to SQL over contacts_contact (aliased as c) with the same
@@ -140,6 +143,23 @@ func (c *SQLConverter) attributeCondition(resolver contactql.Resolver, cond *con
 		}
 		return c.compare(cond, "c.language", c.param(strings.ToLower(value)), true)
 
+	case contactql.AttributeEmail:
+		// as in Elastic: equality is exact and case insensitive, ~ matches inside the address (a substring here,
+		// where Elastic matches whole tokens), and != matches contacts without an email
+		if isSetCheck(cond) {
+			return negateIf(cond.Operator() == contactql.OpEqual, "(c.email IS NOT NULL AND c.email != '')"), nil
+		}
+
+		switch cond.Operator() {
+		case contactql.OpEqual:
+			return fmt.Sprintf("lower(c.email) = %s", c.param(strings.ToLower(value))), nil
+		case contactql.OpNotEqual:
+			return fmt.Sprintf("lower(c.email) IS DISTINCT FROM %s", c.param(strings.ToLower(value))), nil
+		case contactql.OpContains:
+			return fmt.Sprintf("c.email ILIKE %s", c.param("%"+escapeLike(value)+"%")), nil
+		}
+		return "", unsupportedOperator(cond)
+
 	case contactql.AttributeUUID:
 		return c.compare(cond, "c.uuid", c.param(strings.ToLower(value)), false)
 
@@ -183,15 +203,18 @@ func (c *SQLConverter) attributeCondition(resolver contactql.Resolver, cond *con
 		return c.exists(cond, member)
 
 	case contactql.AttributeFlow:
+		// a contact's current flow is a soft reference by UUID which can outlive its flow. Elastic indexes the id
+		// of the flow that reference resolves to, and nothing when it resolves to none (see IndexContacts), so a
+		// contact is "in a flow" only if a flow of its org has that UUID
 		if isSetCheck(cond) {
-			return isNull(cond, "c.current_flow_id"), nil
+			return negateIf(cond.Operator() == contactql.OpEqual, currentFlowExists), nil
 		}
 
 		flow := cond.ValueAsFlow(resolver)
 		if flow == nil {
 			return "", fmt.Errorf("'%s' is not a valid flow name", value)
 		}
-		return c.compare(cond, "c.current_flow_id", c.param(c.assets.Flow(flow)), true)
+		return c.exists(cond, fmt.Sprintf(currentFlowIs, c.param(c.assets.Flow(flow))))
 
 	case contactql.AttributeHistory:
 		if isSetCheck(cond) {
@@ -375,6 +398,8 @@ func (c *SQLConverter) Sort(sortBy string, resolver contactql.Resolver) (string,
 		return "c.id " + direction, nil
 	case contactql.AttributeName:
 		expr = "lower(c.name)"
+	case contactql.AttributeEmail:
+		expr = "lower(NULLIF(c.email, ''))"
 	case contactql.AttributeCreatedOn, contactql.AttributeLastSeenOn, contactql.AttributeLanguage:
 		expr = "c." + property
 	default:

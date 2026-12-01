@@ -34,7 +34,8 @@ func TestLoadOrg(t *testing.T) {
 	rt.DB.MustExec(`UPDATE orgs_org SET features = '{"unrestricted_webhooks"}' WHERE id = $1`, testdb.Org1.ID)
 	rt.DB.MustExec(`UPDATE orgs_org SET limits = '{"contacts": 1000}' WHERE id = $1`, testdb.Org1.ID)
 	rt.DB.MustExec(`UPDATE orgs_org SET max_ticket_idle_days = 14 WHERE id = $1`, testdb.Org1.ID)
-	rt.DB.MustExec(`UPDATE orgs_org SET is_suspended = TRUE, suspended_on = NOW(), limits = '{"groups": 250}' WHERE id = $1`, testdb.Org2.ID)
+	rt.DB.MustExec(`UPDATE orgs_org SET limits = '{"groups": 250}' WHERE id = $1`, testdb.Org2.ID)
+	testdb.Org2.SetStatus(t, rt, models.OrgStatusSuspended)
 	rt.DB.MustExec(`UPDATE orgs_org SET flow_languages = '{}' WHERE id = $1`, testdb.Org2.ID)
 	rt.DB.MustExec(`UPDATE orgs_org SET date_format = 'M' WHERE id = $1`, testdb.Org2.ID)
 
@@ -42,7 +43,8 @@ func TestLoadOrg(t *testing.T) {
 	assert.NoError(t, err)
 
 	assert.Equal(t, models.OrgID(1), org.ID())
-	assert.False(t, org.Suspended())
+	assert.Equal(t, models.OrgStatusActive, org.Status())
+	assert.False(t, org.IsSuspended())
 	assert.True(t, org.HasFeature(models.FeatureUnrestrictedWebhooks))
 	assert.False(t, org.HasFeature("teams"))
 	assert.Equal(t, "smtp://foo:bar", org.FlowSMTP())
@@ -60,7 +62,8 @@ func TestLoadOrg(t *testing.T) {
 
 	org, err = models.LoadOrg(ctx, rt.Config, rt.DB.DB, testdb.Org2.ID)
 	assert.NoError(t, err)
-	assert.True(t, org.Suspended())
+	assert.Equal(t, models.OrgStatusSuspended, org.Status())
+	assert.True(t, org.IsSuspended())
 	assert.False(t, org.HasFeature(models.FeatureUnrestrictedWebhooks))
 	assert.Equal(t, "", org.FlowSMTP())
 	assert.Equal(t, models.NoLimit, org.ContactLimit()) // limits set but no contacts key
@@ -79,7 +82,7 @@ func TestGetOrgIDFromUUID(t *testing.T) {
 	ctx, rt := testsuite.Runtime(t)
 
 	// mark org 2 deleted
-	rt.DB.MustExec(`UPDATE orgs_org SET is_active = FALSE WHERE id = $1`, testdb.Org2.ID)
+	rt.DB.MustExec(`UPDATE orgs_org SET deleted_on = NOW() WHERE id = $1`, testdb.Org2.ID)
 
 	orgID, err := models.GetOrgIDFromUUID(ctx, rt.DB.DB, models.OrgUUID(testdb.Org1.UUID))
 	require.NoError(t, err)
@@ -157,6 +160,18 @@ func TestEmailService(t *testing.T) {
 	org1, org2 = loadOrgs()
 	assertSMTP(org1, "", false)
 	assertSMTP(org2, `smtp://foo:bar@example.com?from=foo%40example.com`, true)
+
+	// a suspended workspace can't send email, whatever its configuration
+	testdb.Org1.SetStatus(t, rt, models.OrgStatusSuspended)
+
+	org1, _ = loadOrgs()
+	for _, simulated := range []bool{false, true} {
+		svc, err := org1.EmailService(ctx, rt, nil, simulated)
+		assert.Equal(t, models.ErrOrgSuspended, err)
+		assert.Nil(t, svc)
+	}
+
+	testdb.Org1.SetStatus(t, rt, models.OrgStatusActive)
 
 	// a malformed configuration errors in simulated sessions too
 	rt.DB.MustExec(`UPDATE orgs_org SET flow_smtp = 'xyz://zed' WHERE id = $1`, testdb.Org1.ID)

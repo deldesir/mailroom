@@ -12,7 +12,8 @@
 # Upstream tests that can only mean something with the services on are skipped by name:
 #   - bodies that drive Elasticsearch, DynamoDB or S3 directly (rt.ES.Client, rt.Dynamo.History, rt.S3.Client ...)
 #     rather than through the runtime's gates: TestDeindexContacts, TestPruneContacts,
-#     TestResolveRecipientsIndexesExcludedCreatedContacts, TestDeindex, TestResendClearsPreviousStatus. With the
+#     TestResolveRecipientsIndexesExcludedCreatedContacts, TestDeindex, TestIndexContactsCurrentFlow,
+#     TestResendClearsPreviousStatus. With the
 #     services off they dereference nil, and the panic takes the rest of the package's tests down with it.
 #   - TestGetContactUUIDsForQuery: one case asserts that a contact created after indexing is invisible to an OR
 #     query, that is, index lag. In Postgres the contact is found.
@@ -26,7 +27,7 @@ export MAILROOM_TEST_NANORP=1
 status=0
 
 go test -count=1 \
-	-skip '^TestDeindexContacts$|^TestPruneContacts$|^TestResolveRecipientsIndexesExcludedCreatedContacts$|^TestDeindex$|^TestGetContactUUIDsForQuery$' \
+	-skip '^TestDeindexContacts$|^TestPruneContacts$|^TestResolveRecipientsIndexesExcludedCreatedContacts$|^TestDeindex$|^TestIndexContactsCurrentFlow$|^TestGetContactUUIDsForQuery$' \
 	./core/search/... ./web/contact/... ./runtime/... ./cmd/... ./core/knowledge/... || status=1
 
 go test -count=1 \
