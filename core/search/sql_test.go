@@ -86,10 +86,11 @@ func TestSQLConverterQuery(t *testing.T) {
 	require.NoError(t, err)
 
 	tcs := []struct {
-		query string
-		sql   string
-		args  []any
-		err   string
+		query    string
+		sql      string
+		args     []any
+		err      string
+		parseErr string // the query is refused by the parser itself, before any conversion
 	}{
 		// name
 		{query: `name = "Bob"`, sql: `lower(btrim(c.name)) = $1`, args: []any{"bob"}},
@@ -118,7 +119,8 @@ func TestSQLConverterQuery(t *testing.T) {
 		{query: `uuid != "3adcda88-9a9f-4a5d-a8d6-5b92f0e5b8d3"`, sql: `c.uuid != $1`, args: []any{"3adcda88-9a9f-4a5d-a8d6-5b92f0e5b8d3"}},
 		{query: `id = 123`, sql: `c.id = $1`, args: []any{int64(123)}},
 		{query: `id != 123`, sql: `c.id != $1`, args: []any{int64(123)}},
-		{query: `id = abc`, err: "'abc' is not a valid contact id"},
+		// since goflow refuses a non-integer id when it parses the query, the converter never sees one
+		{query: `id = abc`, parseErr: "'abc' is not a valid contact ID"},
 		{query: `ref = ` + ref, sql: `c.id = $1`, args: []any{int64(123)}},
 		{query: `ref = xyz`, sql: `c.id = $1`, args: []any{int64(0)}},
 
@@ -161,11 +163,18 @@ func TestSQLConverterQuery(t *testing.T) {
 		{query: `group = ""`, sql: `NOT EXISTS (SELECT 1 FROM contacts_contactgroup_contacts gc JOIN contacts_contactgroup g ON g.id = gc.contactgroup_id WHERE gc.contact_id = c.id AND g.group_type IN ($1, $2))`, args: []any{models.GroupTypeManual, models.GroupTypeSmart}},
 		{query: `group != ""`, sql: `EXISTS (SELECT 1 FROM contacts_contactgroup_contacts gc JOIN contacts_contactgroup g ON g.id = gc.contactgroup_id WHERE gc.contact_id = c.id AND g.group_type IN ($1, $2))`, args: []any{models.GroupTypeManual, models.GroupTypeSmart}},
 
+		// email
+		{query: `email = Fay@Example.com`, sql: `lower(c.email) = $1`, args: []any{"fay@example.com"}},
+		{query: `email != fay@example.com`, sql: `lower(c.email) IS DISTINCT FROM $1`, args: []any{"fay@example.com"}},
+		{query: `email ~ example`, sql: `c.email ILIKE $1`, args: []any{"%example%"}},
+		{query: `email = ""`, sql: `NOT (c.email IS NOT NULL AND c.email != '')`, args: []any{}},
+		{query: `email != ""`, sql: `(c.email IS NOT NULL AND c.email != '')`, args: []any{}},
+
 		// flow and history
-		{query: `flow = registration`, sql: `c.current_flow_id = $1`, args: []any{int64(234)}},
-		{query: `flow != registration`, sql: `c.current_flow_id IS DISTINCT FROM $1`, args: []any{int64(234)}},
-		{query: `flow = ""`, sql: `c.current_flow_id IS NULL`, args: []any{}},
-		{query: `flow != ""`, sql: `c.current_flow_id IS NOT NULL`, args: []any{}},
+		{query: `flow = registration`, sql: `EXISTS (SELECT 1 FROM flows_flow f WHERE f.uuid = c.current_flow_uuid AND f.org_id = c.org_id AND f.id = $1)`, args: []any{int64(234)}},
+		{query: `flow != registration`, sql: `NOT EXISTS (SELECT 1 FROM flows_flow f WHERE f.uuid = c.current_flow_uuid AND f.org_id = c.org_id AND f.id = $1)`, args: []any{int64(234)}},
+		{query: `flow = ""`, sql: `NOT EXISTS (SELECT 1 FROM flows_flow f WHERE f.uuid = c.current_flow_uuid AND f.org_id = c.org_id)`, args: []any{}},
+		{query: `flow != ""`, sql: `EXISTS (SELECT 1 FROM flows_flow f WHERE f.uuid = c.current_flow_uuid AND f.org_id = c.org_id)`, args: []any{}},
 		{query: `history = registration`, sql: `EXISTS (SELECT 1 FROM flows_flowrun r WHERE r.contact_id = c.id AND r.flow_id = $1)`, args: []any{int64(234)}},
 		{query: `history != registration`, sql: `NOT EXISTS (SELECT 1 FROM flows_flowrun r WHERE r.contact_id = c.id AND r.flow_id = $1)`, args: []any{int64(234)}},
 		{query: `history = ""`, sql: `NOT EXISTS (SELECT 1 FROM flows_flowrun r WHERE r.contact_id = c.id)`, args: []any{}},
@@ -219,6 +228,10 @@ func TestSQLConverterQuery(t *testing.T) {
 
 	for _, tc := range tcs {
 		parsed, err := parse.Query(env, tc.query, resolver)
+		if tc.parseErr != "" {
+			assert.EqualError(t, err, tc.parseErr, "parse error mismatch for %s", tc.query)
+			continue
+		}
 		require.NoError(t, err, "unexpected parse error for %s", tc.query)
 
 		conv := search.NewSQLConverter(env, mapper)
