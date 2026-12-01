@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   suite:
-    name: Upstream's suite on ${{ matrix.dynamo.name }}
+    name: Upstream's suite on ${{ matrix.dynamo.name }}, history ${{ matrix.order }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -35,6 +35,11 @@ jobs:
             image: amazon/dynamodb-local:3.3.1
           - name: ExtendDB
             image: extenddb/extenddb-dev:1.1.0
+        # "as scanned": the suite as it is. "sorted": the history table's items sorted by key before the
+        # tests compare them. A Scan promises no order across partitions, and the fixtures hold the order
+        # DynamoDB Local happens to return. With both stand-ins sorted the same data gives the same test
+        # output, so the two sorted runs are compared with each other, not with the fixtures.
+        order: [as scanned, sorted]
     container:
       image: golang:1.27-trixie
 
@@ -117,6 +122,14 @@ jobs:
           echo "::error::nothing answers on dynamodb:8000 after a minute"
           exit 1
 
+      - name: Sort the scanned history by key
+        if: matrix.order == 'sorted'
+        run: |
+          sed -i 's|^import (|import (\n\t"sort"|' testsuite/dynamo.go
+          sed -i 's|^\tallItems := dyntest.ScanAll(t, rt.Dynamo.History.Client(), table)$|&\n\tsort.SliceStable(allItems, func(i, j int) bool { if allItems[i].PK != allItems[j].PK { return allItems[i].PK < allItems[j].PK }; return allItems[i].SK < allItems[j].SK })|' testsuite/dynamo.go
+          test "$(grep -c 'sort.SliceStable(allItems' testsuite/dynamo.go)" = 1
+          go vet ./testsuite/
+
       - name: Run tests
         shell: bash
         run: |
@@ -129,11 +142,11 @@ jobs:
         run: |
           test -f test.log || { echo "no test log" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
           {
-            echo "## ${{ matrix.dynamo.name }}"
+            echo "## ${{ matrix.dynamo.name }}, history ${{ matrix.order }}"
             echo
             echo "Packages passing: $(grep -c '^ok ' test.log); failing: $(grep -cE '^FAIL[[:space:]]' test.log)"
             echo
             echo '```'
-            grep -E '^(--- FAIL|FAIL[[:space:]]|panic:)' test.log | sort | uniq | head -200
+            { grep -E '^(--- FAIL|FAIL[[:space:]]|panic:)' test.log || true; } | sort | uniq | head -200
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
