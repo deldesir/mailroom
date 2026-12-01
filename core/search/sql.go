@@ -116,7 +116,7 @@ func (c *SQLConverter) attributeCondition(resolver contactql.Resolver, cond *con
 
 		switch cond.Operator() {
 		case contactql.OpEqual:
-			return "lower(btrim(c.name)) = " + c.param(strings.ToLower(strings.TrimSpace(value))), nil
+			return "lower(btrim(c.name)) != " + c.param(strings.ToLower(strings.TrimSpace(value))), nil
 		case contactql.OpNotEqual:
 			return "(c.name IS NULL OR lower(btrim(c.name)) != " + c.param(strings.ToLower(strings.TrimSpace(value))) + ")", nil
 		case contactql.OpContains:
