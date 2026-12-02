@@ -38,8 +38,9 @@ go test -count=1 \
 # The mode of a deployment with the store on: DynamoDB on (a DynamoDB-compatible server at the suite's "dynamodb"
 # host), Elasticsearch and S3 still off. Upstream's whole suite, since the store is written from most packages,
 # less the search tests above and the sixteen tests that compare a scanned table with a list in a stored order:
-# a scan promises no order, and the data those tests hold was found the same item for item.
+# a scan promises no order, and the data those tests hold was found the same item for item. Eight more assert on
+# search or on S3 beyond the helpers' guards, which stay off in this mode; they are skipped by name here.
 MAILROOM_TEST_STORE=1 go test -count=1 \
-	-skip '^TestDeindexContacts$|^TestPruneContacts$|^TestResolveRecipientsIndexesExcludedCreatedContacts$|^TestDeindex$|^TestIndexContactsCurrentFlow$|^TestGetContactUUIDsForQuery$|^TestBroadcastWithLock$|^TestCampaigns$|^TestContactEmailChanged$|^TestContactFieldChanged$|^TestContactGroupsChanged$|^TestContactImports$|^TestContactNameChanged$|^TestContactURNsChanged$|^TestInputLabelsAdded$|^TestMsgCreated$|^TestMsgCreatedTicketReply$|^TestMsgReceived$|^TestMsgReceivedTicket$|^TestTicketOpened$|^TestTicketReopen$|^TestWebhookCalled$' \
+	-skip '^TestDeindexContacts$|^TestPruneContacts$|^TestResolveRecipientsIndexesExcludedCreatedContacts$|^TestDeindex$|^TestIndexContactsCurrentFlow$|^TestGetContactUUIDsForQuery$|^TestBroadcastWithLock$|^TestCampaigns$|^TestContactEmailChanged$|^TestContactFieldChanged$|^TestContactGroupsChanged$|^TestContactImports$|^TestContactNameChanged$|^TestContactURNsChanged$|^TestInputLabelsAdded$|^TestMsgCreated$|^TestMsgCreatedTicketReply$|^TestMsgReceived$|^TestMsgReceivedTicket$|^TestTicketOpened$|^TestTicketReopen$|^TestWebhookCalled$|^TestStoreAttachment$|^TestSearch$|^TestContactImportsIndexing$|^TestTicketClosedIndexesContact$|^TestSendBroadcastToURNsIndexesCreatedContacts$|^TestDeindexDeletedOrgsCron$|^TestMsgReceivedNewURN$|^TestVonageIVR$' \
 	./... || status=1
 exit $status
