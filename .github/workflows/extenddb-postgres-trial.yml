@@ -1,0 +1,170 @@
+name: ExtendDB trial, part 2
+
+# A trial, not a check. Nothing here gates a merge, and this branch is never merged.
+#
+# Part 1 ran upstream's suite against ExtendDB's test image (SQLite behind it, plain HTTP). This part runs it
+# against the form a box would run: ExtendDB built from source at a tag, its PostgreSQL backend on PostgreSQL
+# 16, TLS on with the self-signed certificate `extenddb init` writes, a static access key imported for the
+# suite. The suite's endpoint and credential are replaced at run time; no Go file changes in git.
+#
+# Every step prints what it learned (the server's version, its help, the init output, the connection count,
+# the server's memory at the end), because the first run of this part is as much a reading of the tool as a
+# test of it. Plain commands only, no actions.
+
+on:
+  push:
+    branches: [extenddb-trial]
+    paths: [.github/workflows/extenddb-postgres-trial.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  EXTENDDB_TAG: v1.1.0
+  RUST_TOOLCHAIN: "1.94.0"
+  KEY_ID: AKIAIOSFODNN7EXAMPLE
+  KEY_SECRET: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+
+jobs:
+  suite:
+    name: Upstream's suite on ExtendDB's PostgreSQL backend, behind TLS
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    container:
+      image: golang:1.27-trixie
+
+    services:
+      valkey:
+        image: valkey/valkey:8.1-alpine
+        env:
+          VALKEY_EXTRA_FLAGS: --databases 64
+      postgres:
+        # one PostgreSQL 16 for the suite's database and for ExtendDB's two (catalog and data)
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_PASSWORD: temba
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+      elastic:
+        image: elasticsearch:9.3.3
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: false
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+          cluster.routing.allocation.disk.watermark.low: 1gb
+          cluster.routing.allocation.disk.watermark.high: 1gb
+          cluster.routing.allocation.disk.watermark.flood_stage: 1gb
+        options: --health-cmd "curl http://localhost:9200/_cluster/health" --health-interval 10s --health-timeout 5s --health-retries 5
+      s3:
+        image: chrislusf/seaweedfs:4.47
+        env:
+          AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
+          AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+        options: --health-cmd "curl -f http://localhost:8333/status" --health-interval 5s --health-timeout 2s --health-retries 10
+
+    steps:
+      - name: Fetch the commit under test
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Rust and the Postgres client
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends build-essential pkg-config libssl-dev curl ca-certificates procps wget gnupg
+          # the suite's test dump is written by PostgreSQL 18: the client that reads it, and the fork's stand-in that loads it into 16
+          . /etc/os-release
+          echo "deb http://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list
+          wget --quiet -O /etc/apt/trusted.gpg.d/postgresql.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends postgresql-client-18
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          "$HOME/.cargo/bin/rustc" --version
+
+      - name: Build ExtendDB from source at the tag
+        run: |
+          git clone -q --depth 1 --branch "$EXTENDDB_TAG" https://github.com/ExtendDB/extenddb /tmp/extenddb
+          cd /tmp/extenddb
+          start=$(date +%s)
+          "$HOME/.cargo/bin/cargo" build --release 2>&1 | tail -5
+          echo "build: $(( $(date +%s) - start )) s, binary $(stat -c %s target/release/extenddb) bytes"
+          install -m 0755 target/release/extenddb /usr/local/bin/extenddb
+          extenddb --version || true
+          extenddb --help | head -60 || true
+          extenddb init --help | head -80 || true
+
+      - name: Initialize ExtendDB's two databases and its certificate
+        run: |
+          set -x
+          extenddb init --pg-host postgres --pg-port 5432 --pg-user postgres --pg-pass temba \
+            --bind-addr 127.0.0.1 --tls-san localhost 2>&1 | tail -40
+          ls -la "$HOME/.extenddb" "$HOME/.extenddb/tls" || true
+          cat "$HOME/.extenddb/extenddb.toml" 2>/dev/null | sed -E 's/(password|pass)=[^ &"]*/\1=…/g' | head -60 || true
+          PGPASSWORD=temba psql -h postgres -U postgres -Atc "select datname from pg_database" | tr '\n' ' '; echo
+
+      - name: A static access key for the suite
+        run: |
+          set -x
+          extenddb settings --help | head -30 || true
+          extenddb settings set allow_credential_import true 2>&1 | tail -3 || true
+          extenddb manage --help | head -40 || true
+          extenddb manage import-access-key --help | head -40 || true
+          extenddb manage import-access-key --access-key-id "$KEY_ID" --secret-access-key "$KEY_SECRET" --yes 2>&1 | tail -5 || true
+
+      - name: Start the server on port 8000 behind TLS
+        run: |
+          EXTENDDB__SERVER__PORT=8000 nohup extenddb serve > /tmp/extenddb.log 2>&1 &
+          echo $! > /tmp/extenddb.pid
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' --cacert "$HOME/.extenddb/tls/cert.pem" https://localhost:8000/ || true)
+            if [ "$code" != "000" ] && [ -n "$code" ]; then echo "ExtendDB answers on https://localhost:8000 with HTTP $code"; exit 0; fi
+            sleep 2
+          done
+          echo "::error::ExtendDB does not answer on https://localhost:8000"; tail -40 /tmp/extenddb.log; exit 1
+
+      - name: Initialize the suite's database
+        run: |
+          export PGPASSWORD=temba
+          psql -h postgres -U postgres --no-password -c "CREATE USER mailroom_test PASSWORD 'temba';"
+          psql -h postgres -U postgres --no-password -c "ALTER ROLE mailroom_test WITH SUPERUSER;"
+          psql -h postgres -U postgres --no-password -c "CREATE DATABASE mailroom_test;"
+          install -m 0755 .github/fork/pg_restore /usr/local/bin/pg_restore
+          test "$(command -v pg_restore)" = /usr/local/bin/pg_restore
+
+      - name: Point the suite at the server, with its credential and certificate
+        run: |
+          sed -i \
+            -e 's|t.Setenv("AWS_ACCESS_KEY_ID", "root")|t.Setenv("AWS_ACCESS_KEY_ID", "'"$KEY_ID"'")|' \
+            -e 's|t.Setenv("AWS_SECRET_ACCESS_KEY", "tembatemba")|t.Setenv("AWS_SECRET_ACCESS_KEY", "'"$KEY_SECRET"'")|' \
+            -e 's|http://dynamodb:8000|https://localhost:8000|' \
+            testsuite/runtime.go
+          grep -nE "EXAMPLE|localhost:8000" testsuite/runtime.go
+          echo "AWS_CA_BUNDLE=$HOME/.extenddb/tls/cert.pem" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        shell: bash
+        env:
+          FORK_PG_RESTORE: /usr/lib/postgresql/18/bin/pg_restore
+        run: |
+          set -o pipefail
+          go test -count=1 ./... 2>&1 | tee test.log
+
+      - name: What the server cost and what failed
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## ExtendDB $EXTENDDB_TAG, PostgreSQL backend, TLS"
+            echo
+            pid=$(cat /tmp/extenddb.pid 2>/dev/null); [ -n "$pid" ] && echo "server memory (RSS): $(ps -o rss= -p "$pid" 2>/dev/null | awk '{printf "%d MB", $1/1024}')"
+            echo "PostgreSQL connections at the end: $(PGPASSWORD=temba psql -h postgres -U postgres -Atc 'select count(*) from pg_stat_activity' 2>/dev/null)"
+            echo "ExtendDB's databases: $(PGPASSWORD=temba psql -h postgres -U postgres -Atc "select string_agg(datname || ' ' || pg_size_pretty(pg_database_size(datname)), ', ') from pg_database where datname not in ('postgres','template0','template1','mailroom_test','test_mailroom_test')" 2>/dev/null)"
+            echo
+            if [ -f test.log ]; then
+              echo "Packages passing: $(grep -c '^ok ' test.log); failing: $(grep -cE '^FAIL[[:space:]]' test.log)"
+              echo; echo '```'; { grep -E '^(--- FAIL|FAIL[[:space:]]|panic:)' test.log || true; } | sort | uniq | head -200; echo '```'
+            fi
+            echo; echo "server log, last lines:"; echo '```'; tail -30 /tmp/extenddb.log 2>/dev/null; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
