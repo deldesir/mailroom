@@ -1,0 +1,110 @@
+name: Fork
+
+# This fork's own check, and the only workflow in this directory.
+#
+# It runs the fork's tests in the mode the fork is deployed in ("nanoRP": contact searches in Postgres, and no
+# DynamoDB, object store or search cluster), against the PostgreSQL release those deployments run, which is
+# older than the one upstream tests on.
+#
+# Upstream's workflows are removed in this fork on purpose (.github/fork/removed lists them and says why). One
+# that upstream adds later arrives with a merge: the first step below fails until somebody has read it.
+#
+# Plain commands only, no actions, so that nothing outside this repository and the images named here runs.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      go_image: ${{ steps.go.outputs.image }}
+    steps:
+      - name: Fetch the commit under test
+        run: |
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: No workflow that has not been read
+        run: |
+          found=$(ls .github/workflows | sort | tr '\n' ' ' | sed 's/ $//')
+          if [ "$found" != "fork.yml" ]; then
+            echo "::error::Workflows in the tree: ${found}. Only fork.yml is expected. Read the new one, then remove it and add it to .github/fork/removed, or keep it and name it in this step."
+            exit 1
+          fi
+
+      - name: The Go image go.mod asks for
+        id: go
+        run: |
+          version=$(sed -n 's/^go \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' go.mod | head -1)
+          test -n "$version" || { echo "::error::no go directive found in go.mod"; exit 1; }
+          echo "image=golang:${version}-trixie" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Tests in the fork's mode
+    needs: plan
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.plan.outputs.go_image }}
+
+    services:
+      valkey:
+        image: valkey/valkey:8.1-alpine
+        env:
+          # enough databases for test claims to be coordinated (see testsuite/valkey.go)
+          VALKEY_EXTRA_FLAGS: --databases 64
+      postgres:
+        # the PostgreSQL major release and the pgvector release nanoRP deployments run
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_PASSWORD: temba
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+
+    env:
+      # the client that reads the test dump: at least as new as the PostgreSQL upstream writes it with
+      PG_CLIENT_MAJOR: "18"
+
+    steps:
+      - name: Fetch the commit under test
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Install the Postgres client
+        run: |
+          . /etc/os-release
+          echo "deb http://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list
+          wget --quiet -O /etc/apt/trusted.gpg.d/postgresql.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends "postgresql-client-${PG_CLIENT_MAJOR}"
+          # the suite calls "pg_restore": give it the stand-in that loads a newer dump into the older server
+          install -m 0755 .github/fork/pg_restore /usr/local/bin/pg_restore
+          test "$(command -v pg_restore)" = /usr/local/bin/pg_restore
+
+      - name: Initialize database
+        # a separate user, as in upstream's own tests, so that everything it owns can be dropped between tests;
+        # superuser because the test dump creates the vector extension
+        run: |
+          export PGPASSWORD=temba
+          psql -h postgres -U postgres --no-password -c "CREATE USER mailroom_test PASSWORD 'temba';"
+          psql -h postgres -U postgres --no-password -c "ALTER ROLE mailroom_test WITH SUPERUSER;"
+          psql -h postgres -U postgres --no-password -c "CREATE DATABASE mailroom_test;"
+          psql -h postgres -U postgres --no-password -Atc "SELECT 'server: ' || version();"
+
+      - name: Run tests
+        env:
+          FORK_PG_RESTORE: /usr/lib/postgresql/${{ env.PG_CLIENT_MAJOR }}/bin/pg_restore
+        run: sh .github/fork/test.sh
