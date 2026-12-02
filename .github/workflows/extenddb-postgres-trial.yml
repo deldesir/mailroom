@@ -99,30 +99,44 @@ jobs:
         run: |
           set -x
           extenddb init --pg-host postgres --pg-port 5432 --pg-user postgres --pg-pass temba \
-            --bind-addr 127.0.0.1 --tls-san localhost 2>&1 | tail -40
-          ls -la "$HOME/.extenddb" "$HOME/.extenddb/tls" || true
-          cat "$HOME/.extenddb/extenddb.toml" 2>/dev/null | sed -E 's/(password|pass)=[^ &"]*/\1=…/g' | head -60 || true
+            --bind-addr 127.0.0.1 --tls-san localhost 2>&1 | tee /tmp/init.out | tail -40
+          # the admin password is printed once by init; the management commands read it from EXTENDDB_PASSWORD
+          PW=$(grep -oE 'Password: +[^ ]+' /tmp/init.out | awk '{print $2}'); test -n "$PW"
+          echo "::add-mask::$PW"
+          echo "EXTENDDB_PASSWORD=$PW" >> "$GITHUB_ENV"
+          # every command reads extenddb.toml from the working directory; the server's port comes from it
+          ls -la extenddb.toml "$HOME/.extenddb" "$HOME/.extenddb/tls" || true
+          sed -E 's/(password|pass)=[^ &"]*/\1=…/g; s|://[^:]+:[^@]+@|://…:…@|g' extenddb.toml | head -80 || true
+          PORT=$(awk '/^\[server\]/{f=1} f&&/^port *=/{print $3; exit}' extenddb.toml); echo "EXTENDDB_PORT=${PORT:-18443}" >> "$GITHUB_ENV"
           PGPASSWORD=temba psql -h postgres -U postgres -Atc "select datname from pg_database" | tr '\n' ' '; echo
 
-      - name: A static access key for the suite
-        run: |
-          set -x
-          extenddb settings --help | head -30 || true
-          extenddb settings set allow_credential_import true 2>&1 | tail -3 || true
-          extenddb manage --help | head -40 || true
-          extenddb manage import-access-key --help | head -40 || true
-          extenddb manage import-access-key --access-key-id "$KEY_ID" --secret-access-key "$KEY_SECRET" --yes 2>&1 | tail -5 || true
+      - name: Allow a key to be imported (a runtime setting, read by the server when it starts)
+        run: extenddb settings set allow_credential_import true 2>&1 | tail -3
 
-      - name: Start the server on port 8000 behind TLS
+      - name: Start the server behind TLS
         run: |
-          EXTENDDB__SERVER__PORT=8000 nohup extenddb serve > /tmp/extenddb.log 2>&1 &
+          nohup extenddb serve > /tmp/extenddb.log 2>&1 &
           echo $! > /tmp/extenddb.pid
           for i in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' --cacert "$HOME/.extenddb/tls/cert.pem" https://localhost:8000/ || true)
-            if [ "$code" != "000" ] && [ -n "$code" ]; then echo "ExtendDB answers on https://localhost:8000 with HTTP $code"; exit 0; fi
+            code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' --cacert "$HOME/.extenddb/tls/cert.pem" "https://localhost:$EXTENDDB_PORT/" || true)
+            if [ "$code" != "000" ] && [ -n "$code" ]; then echo "ExtendDB answers on https://localhost:$EXTENDDB_PORT with HTTP $code"; exit 0; fi
             sleep 2
           done
-          echo "::error::ExtendDB does not answer on https://localhost:8000"; tail -40 /tmp/extenddb.log; exit 1
+          echo "::error::ExtendDB does not answer on https://localhost:$EXTENDDB_PORT"; tail -40 /tmp/extenddb.log; exit 1
+
+      - name: A user, a policy and the suite's key, through the management API
+        # the manage commands are a client of the running server's /management endpoints
+        run: |
+          set -x
+          extenddb manage --help | sed -n '/^Options/,$p' || true
+          extenddb manage --user admin list-accounts 2>&1 | tee /tmp/accounts.out
+          ACCOUNT_ID=$(grep -oE '[0-9]{12}' /tmp/accounts.out | head -1); test -n "$ACCOUNT_ID"
+          extenddb manage --user admin create-user --account-id "$ACCOUNT_ID" --user-name suite
+          extenddb manage --user admin put-user-policy --account-id "$ACCOUNT_ID" --user-name suite --policy-name FullAccess \
+            --policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"*"}]}'
+          extenddb manage --user admin import-access-key --account-id "$ACCOUNT_ID" --user-name suite \
+            --access-key-id "$KEY_ID" --secret-access-key "$KEY_SECRET" --yes
+          extenddb manage --user admin list-access-keys --account-id "$ACCOUNT_ID" --user-name suite
 
       - name: Initialize the suite's database
         run: |
@@ -138,9 +152,9 @@ jobs:
           sed -i \
             -e 's|t.Setenv("AWS_ACCESS_KEY_ID", "root")|t.Setenv("AWS_ACCESS_KEY_ID", "'"$KEY_ID"'")|' \
             -e 's|t.Setenv("AWS_SECRET_ACCESS_KEY", "tembatemba")|t.Setenv("AWS_SECRET_ACCESS_KEY", "'"$KEY_SECRET"'")|' \
-            -e 's|http://dynamodb:8000|https://localhost:8000|' \
+            -e 's|http://dynamodb:8000|https://localhost:'"$EXTENDDB_PORT"'|' \
             testsuite/runtime.go
-          grep -nE "EXAMPLE|localhost:8000" testsuite/runtime.go
+          grep -nE "EXAMPLE|localhost:" testsuite/runtime.go
           echo "AWS_CA_BUNDLE=$HOME/.extenddb/tls/cert.pem" >> "$GITHUB_ENV"
 
       - name: Run tests
@@ -167,4 +181,4 @@ jobs:
               echo; echo '```'; { grep -E '^(--- FAIL|FAIL[[:space:]]|panic:)' test.log || true; } | sort | uniq | head -200; echo '```'
             fi
             echo; echo "server log, last lines:"; echo '```'; tail -30 /tmp/extenddb.log 2>/dev/null; echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
