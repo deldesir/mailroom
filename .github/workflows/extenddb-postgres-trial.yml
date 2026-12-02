@@ -165,6 +165,215 @@ jobs:
           set -o pipefail
           go test -count=1 ./... 2>&1 | tee test.log
 
+      - name: The open durability issue tried (acknowledged writes after a storm of cancelled ones), then a restart
+        # the stand-in's issue 988: PutItems answered 200 and gone after requests cancelled during BEGIN. The probe is
+        # written to the module here, not kept in git; it uses the suite's own client library.
+        if: always()
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ env.KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ env.KEY_SECRET }}
+          AWS_REGION: us-east-1
+          GOFLAGS: -mod=mod
+        run: |
+          mkdir -p cmd/durabilityprobe
+          cat > cmd/durabilityprobe/main.go <<'GOEOF'
+          // A probe for the stand-in's open durability issue (acknowledged PutItems lost on PostgreSQL after
+          // requests are cancelled during BEGIN). Written to the module at run time by the trial workflow.
+          //
+          // write mode: a storm of conditional writes cancelled by very short client deadlines, then N plain
+          // writes that the server acknowledges, then a strongly consistent read of each of the N.
+          // check mode: the read alone, for after a restart of the server.
+          package main
+
+          import (
+          	"context"
+          	"errors"
+          	"flag"
+          	"fmt"
+          	"math/rand"
+          	"os"
+          	"strconv"
+          	"sync"
+          	"sync/atomic"
+          	"time"
+
+          	"github.com/aws/aws-sdk-go-v2/aws"
+          	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+          	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+          	"github.com/nyaruka/gocommon/aws/dynamo"
+          )
+
+          func main() {
+          	mode := flag.String("mode", "write", "write or check")
+          	endpoint := flag.String("endpoint", "", "server endpoint")
+          	table := flag.String("table", "DurabilityProbe", "table name")
+          	runID := flag.String("run", "r1", "key prefix of this run")
+          	n := flag.Int("n", 2000, "acknowledged writes")
+          	storm := flag.Duration("storm", 10*time.Second, "length of the storm")
+          	workers := flag.Int("workers", 64, "storm goroutines")
+          	flag.Parse()
+
+          	ctx := context.Background()
+          	client, err := dynamo.NewClient(ctx, *endpoint)
+          	if err != nil {
+          		fmt.Println("client:", err)
+          		os.Exit(1)
+          	}
+
+          	if *mode == "write" {
+          		if err := ensureTable(ctx, client, *table); err != nil {
+          			fmt.Println("table:", err)
+          			os.Exit(1)
+          		}
+          		cancelled, answered := stormOfCancelledWrites(ctx, client, *table, *runID, *workers, *storm)
+          		fmt.Printf("storm: %d requests cancelled by their deadline, %d answered\n", cancelled, answered)
+          		acked, failed := acknowledgedWrites(ctx, client, *table, *runID, *n)
+          		fmt.Printf("writes: %d acknowledged, %d failed\n", acked, failed)
+          	}
+          	missing, unreadable := countMissing(ctx, client, *table, *runID, *n)
+          	fmt.Printf("%s: %d of %d acknowledged items missing on a consistent read, %d reads failed\n", *mode, missing, *n, unreadable)
+          	if missing > 0 || unreadable > 0 {
+          		os.Exit(2)
+          	}
+          }
+
+          func ensureTable(ctx context.Context, c *dynamodb.Client, table string) error {
+          	_, err := c.CreateTable(ctx, &dynamodb.CreateTableInput{
+          		TableName: aws.String(table),
+          		AttributeDefinitions: []types.AttributeDefinition{
+          			{AttributeName: aws.String("PK"), AttributeType: types.ScalarAttributeTypeS},
+          			{AttributeName: aws.String("SK"), AttributeType: types.ScalarAttributeTypeS},
+          		},
+          		KeySchema: []types.KeySchemaElement{
+          			{AttributeName: aws.String("PK"), KeyType: types.KeyTypeHash},
+          			{AttributeName: aws.String("SK"), KeyType: types.KeyTypeRange},
+          		},
+          		BillingMode: types.BillingModePayPerRequest,
+          	})
+          	if err != nil {
+          		var inUse *types.ResourceInUseException
+          		if !errors.As(err, &inUse) {
+          			return err
+          		}
+          	}
+          	waiter := dynamodb.NewTableExistsWaiter(c)
+          	return waiter.Wait(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(table)}, 2*time.Minute)
+          }
+
+          func key(runID string, i int) map[string]types.AttributeValue {
+          	return map[string]types.AttributeValue{
+          		"PK": &types.AttributeValueMemberS{Value: runID + "#" + strconv.Itoa(i)},
+          		"SK": &types.AttributeValueMemberS{Value: "item"},
+          	}
+          }
+
+          // stormOfCancelledWrites sends conditional writes whose client deadline (0.1 to 2 ms) cancels most of
+          // them in flight, the way the issue's reproduction does.
+          func stormOfCancelledWrites(ctx context.Context, c *dynamodb.Client, table, runID string, workers int, length time.Duration) (int64, int64) {
+          	var cancelled, answered int64
+          	var wg sync.WaitGroup
+          	until := time.Now().Add(length)
+          	for w := 0; w < workers; w++ {
+          		wg.Add(1)
+          		go func(w int) {
+          			defer wg.Done()
+          			rnd := rand.New(rand.NewSource(int64(w) + time.Now().UnixNano()))
+          			for i := 0; time.Now().Before(until); i++ {
+          				deadline := 100*time.Microsecond + time.Duration(rnd.Int63n(int64(1900*time.Microsecond)))
+          				rctx, cancel := context.WithTimeout(ctx, deadline)
+          				_, err := c.PutItem(rctx, &dynamodb.PutItemInput{
+          					TableName: aws.String(table),
+          					Item: map[string]types.AttributeValue{
+          						"PK": &types.AttributeValueMemberS{Value: runID + "#storm#" + strconv.Itoa(w) + "#" + strconv.Itoa(i)},
+          						"SK": &types.AttributeValueMemberS{Value: "x"},
+          					},
+          					ConditionExpression: aws.String("attribute_not_exists(PK)"),
+          				})
+          				cancel()
+          				if err != nil && errors.Is(err, context.DeadlineExceeded) {
+          					atomic.AddInt64(&cancelled, 1)
+          				} else {
+          					atomic.AddInt64(&answered, 1)
+          				}
+          			}
+          		}(w)
+          	}
+          	wg.Wait()
+          	return cancelled, answered
+          }
+
+          // acknowledgedWrites puts N items with a generous deadline and counts the ones the server acknowledged.
+          func acknowledgedWrites(ctx context.Context, c *dynamodb.Client, table, runID string, n int) (int64, int64) {
+          	var acked, failed int64
+          	var wg sync.WaitGroup
+          	jobs := make(chan int)
+          	for w := 0; w < 16; w++ {
+          		wg.Add(1)
+          		go func() {
+          			defer wg.Done()
+          			for i := range jobs {
+          				rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+          				item := key(runID, i)
+          				item["n"] = &types.AttributeValueMemberN{Value: strconv.Itoa(i)}
+          				_, err := c.PutItem(rctx, &dynamodb.PutItemInput{TableName: aws.String(table), Item: item})
+          				cancel()
+          				if err != nil {
+          					atomic.AddInt64(&failed, 1)
+          					if atomic.LoadInt64(&failed) <= 3 {
+          						fmt.Println("write failed:", err)
+          					}
+          				} else {
+          					atomic.AddInt64(&acked, 1)
+          				}
+          			}
+          		}()
+          	}
+          	for i := 0; i < n; i++ {
+          		jobs <- i
+          	}
+          	close(jobs)
+          	wg.Wait()
+          	return acked, failed
+          }
+
+          // countMissing reads each of the N items with a strongly consistent GetItem.
+          func countMissing(ctx context.Context, c *dynamodb.Client, table, runID string, n int) (int, int) {
+          	missing, unreadable := 0, 0
+          	for i := 0; i < n; i++ {
+          		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+          		out, err := c.GetItem(rctx, &dynamodb.GetItemInput{TableName: aws.String(table), Key: key(runID, i), ConsistentRead: aws.Bool(true)})
+          		cancel()
+          		if err != nil {
+          			unreadable++
+          			if unreadable <= 3 {
+          				fmt.Println("read failed:", err)
+          			}
+          			continue
+          		}
+          		if len(out.Item) == 0 {
+          			missing++
+          			if missing <= 5 {
+          				fmt.Printf("missing: %s#%d\n", runID, i)
+          			}
+          		}
+          	}
+          	return missing, unreadable
+          }
+          GOEOF
+          go run ./cmd/durabilityprobe -mode write -endpoint "https://localhost:$EXTENDDB_PORT" -run "run$GITHUB_RUN_ID" 2>&1 | tee /tmp/probe-write.log || true
+          echo "PostgreSQL sessions idle in transaction after the storm: $(PGPASSWORD=temba psql -h postgres -U postgres -Atc "select count(*) from pg_stat_activity where state = 'idle in transaction'")" | tee /tmp/probe-idle.log
+          pid=$(pgrep -xo extenddb || true); [ -n "$pid" ] && echo "server memory before the restart (VmRSS): $(grep VmRSS /proc/$pid/status | awk '{print $2/1024 " MB"}')" | tee /tmp/probe-rss.log
+          pkill -x extenddb || true; sleep 3
+          nohup extenddb serve >> /tmp/extenddb.log 2>&1 &
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' --cacert "$HOME/.extenddb/tls/cert.pem" "https://localhost:$EXTENDDB_PORT/" || true)
+            if [ "$code" != "000" ] && [ -n "$code" ]; then echo "ExtendDB is back after the restart (HTTP $code)"; break; fi
+            sleep 2
+          done
+          go run ./cmd/durabilityprobe -mode check -endpoint "https://localhost:$EXTENDDB_PORT" -run "run$GITHUB_RUN_ID" 2>&1 | tee /tmp/probe-check.log || true
+          rm -rf cmd/durabilityprobe
+
       - name: What the server cost and what failed
         if: always()
         shell: bash
@@ -172,7 +381,8 @@ jobs:
           {
             echo "## ExtendDB $EXTENDDB_TAG, PostgreSQL backend, TLS"
             echo
-            pid=$(cat /tmp/extenddb.pid 2>/dev/null); [ -n "$pid" ] && echo "server memory (RSS): $(ps -o rss= -p "$pid" 2>/dev/null | awk '{printf "%d MB", $1/1024}')"
+            pid=$(pgrep -xo extenddb || true); [ -n "$pid" ] && echo "server memory at the end (VmRSS): $(grep VmRSS /proc/$pid/status | awk '{print $2/1024 " MB"}')"
+            cat /tmp/probe-rss.log 2>/dev/null || true
             echo "PostgreSQL connections at the end: $(PGPASSWORD=temba psql -h postgres -U postgres -Atc 'select count(*) from pg_stat_activity' 2>/dev/null)"
             echo "ExtendDB's databases: $(PGPASSWORD=temba psql -h postgres -U postgres -Atc "select string_agg(datname || ' ' || pg_size_pretty(pg_database_size(datname)), ', ') from pg_database where datname not in ('postgres','template0','template1','mailroom_test','test_mailroom_test')" 2>/dev/null)"
             echo
@@ -180,5 +390,6 @@ jobs:
               echo "Packages passing: $(grep -c '^ok ' test.log); failing: $(grep -cE '^FAIL[[:space:]]' test.log)"
               echo; echo '```'; { grep -E '^(--- FAIL|FAIL[[:space:]]|panic:)' test.log || true; } | sort | uniq | head -200; echo '```'
             fi
+            echo; echo "### The durability issue tried"; echo '```'; cat /tmp/probe-write.log /tmp/probe-idle.log /tmp/probe-check.log 2>/dev/null; echo '```'
             echo; echo "server log, last lines:"; echo '```'; tail -30 /tmp/extenddb.log 2>/dev/null; echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"

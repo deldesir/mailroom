@@ -18,6 +18,8 @@ name: ExtendDB trial
 on:
   push:
     branches: [extenddb-trial]
+    paths: [.github/workflows/extenddb-trial.yml]
+  workflow_dispatch:
 
 permissions:
   contents: read
