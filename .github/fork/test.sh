@@ -34,4 +34,12 @@ go test -count=1 \
 	-skip '^TestResendClearsPreviousStatus$|^TestSearch$' \
 	./web/msg/... || status=1
 
+
+# The mode of a deployment with the store on: DynamoDB on (a DynamoDB-compatible server at the suite's "dynamodb"
+# host), Elasticsearch and S3 still off. Upstream's whole suite, since the store is written from most packages,
+# less the search tests above and the sixteen tests that compare a scanned table with a list in a stored order:
+# a scan promises no order, and the data those tests hold was found the same item for item.
+MAILROOM_TEST_STORE=1 go test -count=1 \
+	-skip '^TestDeindexContacts$|^TestPruneContacts$|^TestResolveRecipientsIndexesExcludedCreatedContacts$|^TestDeindex$|^TestIndexContactsCurrentFlow$|^TestGetContactUUIDsForQuery$|^TestBroadcastWithLock$|^TestCampaigns$|^TestContactEmailChanged$|^TestContactFieldChanged$|^TestContactGroupsChanged$|^TestContactImports$|^TestContactNameChanged$|^TestContactURNsChanged$|^TestInputLabelsAdded$|^TestMsgCreated$|^TestMsgCreatedTicketReply$|^TestMsgReceived$|^TestMsgReceivedTicket$|^TestTicketOpened$|^TestTicketReopen$|^TestWebhookCalled$' \
+	./... || status=1
 exit $status

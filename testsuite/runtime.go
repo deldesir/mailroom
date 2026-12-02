@@ -35,6 +35,14 @@ var NanoRP = sync.OnceValue(func() bool {
 	return os.Getenv("MAILROOM_TEST_NANORP") != ""
 })
 
+// StoreOn returns whether the nanoRP suite keeps the DynamoDB store on: the mode of a deployment that runs a
+// DynamoDB-compatible server beside its own PostgreSQL, with Elasticsearch and S3 still off. It's selected by
+// setting MAILROOM_TEST_STORE in the environment beside MAILROOM_TEST_NANORP. The server's test image accepts
+// only key ids of AWS's form, so the suite signs with the documentation's example credential in this mode.
+var StoreOn = sync.OnceValue(func() bool {
+	return NanoRP() && os.Getenv("MAILROOM_TEST_STORE") != ""
+})
+
 // Runtime returns the various runtime things a test might need
 func Runtime(t *testing.T) (context.Context, *runtime.Runtime) {
 	// each test gets its own database cloned from a template built from our dump - see dbtemplate.go
@@ -62,6 +70,10 @@ func Runtime(t *testing.T) (context.Context, *runtime.Runtime) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "root")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "tembatemba")
 	t.Setenv("AWS_REGION", "us-east-1")
+	if StoreOn() {
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+	}
 
 	cfg.S3Endpoint = "http://s3:8333"
 	cfg.S3AttachmentsBucket = s3AttachmentsBucket() // this binary's own bucket, emptied before every test - see storage.go
@@ -72,8 +84,10 @@ func Runtime(t *testing.T) (context.Context, *runtime.Runtime) {
 
 	if NanoRP() {
 		cfg.ElasticEndpoint = runtime.ServiceOff
-		cfg.DynamoTablePrefix = runtime.ServiceOff
 		cfg.S3AttachmentsBucket = runtime.ServiceOff
+		if !StoreOn() {
+			cfg.DynamoTablePrefix = runtime.ServiceOff
+		}
 	}
 
 	err := cfg.Parse()
