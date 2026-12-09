@@ -25,7 +25,7 @@ func newContactsQuery(oa *models.OrgAssets, group *models.Group, status models.C
 	conv := NewSQLConverter(oa.Env(), assetMapper)
 
 	// deleted contacts are de-indexed from Elastic so they don't match there either
-	clauses := []string{"c.org_id = " + conv.param(oa.OrgID()), "c.is_active"}
+	clauses := []string{"c.org_id = " + conv.param(oa.OrgID()), "c.deleted_on IS NULL"}
 
 	if group != nil {
 		clauses = append(clauses, fmt.Sprintf("EXISTS (SELECT 1 FROM contacts_contactgroup_contacts gc WHERE gc.contact_id = c.id AND gc.contactgroup_id = %s)", conv.param(group.ID())))

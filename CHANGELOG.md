@@ -1,3 +1,65 @@
+## v26.3.185 (2026-12-08)
+ * Update to goflow v0.305.0 and reference the call on messages received during it
+ * Update dependencies
+ * Stop setting is_active in test data for triggers, campaign events and resthook subscribers and regenerate test dump
+
+## v26.3.184 (2026-12-08)
+ * Stop writing is_active on triggers, campaign events and resthook subscribers
+
+## v26.3.183 (2026-12-07)
+ * Read deleted_on for triggers, campaign events and resthook subscribers and write it on soft delete
+
+## v26.3.182 (2026-12-07)
+ * Make time span webhook config fields durations and reject bare durations without a unit
+ * Remove unread webhook config fields
+
+## v26.3.181 (2026-12-07)
+ * Match IVR callbacks whose UUID isn't one of our calls by the provider's id
+ * Remove mNotify IVR service
+ * Let Code Review run on PRs opened by the Roost agents
+ * Update test database dump for dropped is_active columns
+
+## v26.3.180 (2026-12-04)
+ * Stop writing is_active for channels, groups and flows
+
+## v26.3.179 (2026-12-03)
+ * Update to goflow v0.304.3
+
+## v26.3.178 (2026-12-03)
+ * Read deleted_on for channels, groups and flows and write it on Android channel release
+
+## v26.3.177 (2026-12-03)
+ * Cap flow starts from start_session actions at 100 contacts, keeping queries at 1
+ * Update test database dump for native contact uuid column
+
+## v26.3.176 (2026-12-03)
+ * Add inbox_only option to msg/handle to handle messages without flows
+ * Limit flow starts from start_session actions to a single contact
+
+## v26.3.175 (2026-12-02)
+ * Stop special-casing Android messages stored as sent or delivered before segments
+ * Regenerate test database dump
+
+## v26.3.174 (2026-12-02)
+ * Stop writing contacts_contact.is_active
+
+## v26.3.173 (2026-12-02)
+ * Stop writing webhook call logs to Postgres and keep only the DynamoDB write
+ * Drop flow lookup no longer needed by webhook called handler
+
+## v26.3.172 (2026-12-02)
+ * Accept mNotify callbacks as a POST with parameters in the body and tighten how they are read
+ * Limit the size of IVR callback bodies
+ * Tally campaign fires per day by point type
+
+## v26.3.171 (2026-12-02)
+ * Add mNotify IVR service
+ * Match mNotify callback parameters ignoring case and underscores
+ * Keep mNotify callback secrets out of request logs and don't restart calls on repeated callbacks
+ * Request each mNotify call as its own batch
+ * Flag unconfirmed mNotify provider assumptions and log skips as warnings
+ * Read contact deleted_on instead of is_active
+
 ## v26.3.170 (2026-12-01)
  * Record sent and delivered reports from Android relayers on a message segment rather than the message
  * Clear a message's segments when it's resent and don't let reports take messages stored before segments backwards

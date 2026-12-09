@@ -67,8 +67,8 @@ type Field struct {
 func InsertContact(t *testing.T, rt *runtime.Runtime, org *Org, uuid core.ContactUUID, name string, language i18n.Language, status models.ContactStatus) *Contact {
 	var id models.ContactID
 	err := rt.DB.Get(&id,
-		`INSERT INTO contacts_contact (org_id, is_active, uuid, name, language, status, created_on, modified_on, created_by_id, modified_by_id) 
-		VALUES($1, TRUE, $2, $3, $4, $5, NOW(), NOW(), 1, 1) RETURNING id`, org.ID, uuid, name, language, status,
+		`INSERT INTO contacts_contact (org_id, uuid, name, language, status, created_on, modified_on, created_by_id, modified_by_id) 
+		VALUES($1, $2, $3, $4, $5, NOW(), NOW(), 1, 1) RETURNING id`, org.ID, uuid, name, language, status,
 	)
 	require.NoError(t, err)
 	return &Contact{id, uuid, "", models.NilURNID}
@@ -91,8 +91,8 @@ func InsertContactGroup(t *testing.T, rt *runtime.Runtime, org *Org, uuid assets
 
 	var id models.GroupID
 	err := rt.DB.Get(&id,
-		`INSERT INTO contacts_contactgroup(uuid, org_id, group_type, name, query, status, is_system, is_active, created_by_id, created_on, modified_by_id, modified_on) 
-		 VALUES($1, $2, $3, $4, $5, $6, FALSE, TRUE, 1, NOW(), 1, NOW()) RETURNING id`, uuid, org.ID, groupType, name, null.String(query), status,
+		`INSERT INTO contacts_contactgroup(uuid, org_id, group_type, name, query, status, is_system, created_by_id, created_on, modified_by_id, modified_on) 
+		 VALUES($1, $2, $3, $4, $5, $6, FALSE, 1, NOW(), 1, NOW()) RETURNING id`, uuid, org.ID, groupType, name, null.String(query), status,
 	)
 	require.NoError(t, err)
 

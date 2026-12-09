@@ -374,7 +374,7 @@ func GetContactIDsFromUUIDs(ctx context.Context, db Queryer, orgID OrgID, uuids 
 		return nil, nil
 	}
 
-	ids, err := queryContactIDs(ctx, db, `SELECT id FROM contacts_contact WHERE org_id = $1 AND uuid = ANY($2) AND is_active = TRUE`, orgID, pq.Array(uuids))
+	ids, err := queryContactIDs(ctx, db, `SELECT id FROM contacts_contact WHERE org_id = $1 AND uuid = ANY($2) AND deleted_on IS NULL`, orgID, pq.Array(uuids))
 	if err != nil {
 		return nil, fmt.Errorf("error selecting contact ids by UUID: %w", err)
 	}
@@ -387,7 +387,7 @@ func GetActiveContactUUIDs(ctx context.Context, db Queryer, uuids []core.Contact
 		return nil, nil
 	}
 
-	rows, err := db.QueryContext(ctx, `SELECT uuid FROM contacts_contact WHERE uuid = ANY($1) AND is_active = TRUE`, pq.Array(uuids))
+	rows, err := db.QueryContext(ctx, `SELECT uuid FROM contacts_contact WHERE uuid = ANY($1) AND deleted_on IS NULL`, pq.Array(uuids))
 	if err != nil {
 		return nil, fmt.Errorf("error selecting contact uuids: %w", err)
 	}
@@ -407,7 +407,7 @@ func GetActiveContactUUIDs(ctx context.Context, db Queryer, uuids []core.Contact
 const sqlSelectContactExists = `
 SELECT EXISTS(
 	SELECT 1 FROM contacts_contact
-	 WHERE org_id = $1 AND uuid = $2 AND is_active = TRUE
+	 WHERE org_id = $1 AND uuid = $2 AND deleted_on IS NULL
 	   AND ($3 = 0 OR EXISTS(SELECT 1 FROM contacts_contactgroup_contacts WHERE contactgroup_id = $3 AND contact_id = contacts_contact.id))
 	   AND ($4 = '' OR status = $4)
 )`
@@ -438,7 +438,7 @@ func queryContactIDs(ctx context.Context, db Queryer, query string, args ...any)
 	return ids, nil
 }
 
-const sqlSelectContactIDsPage = `SELECT id FROM contacts_contact WHERE org_id = $1 AND is_active = TRUE AND id > $2 ORDER BY id LIMIT $3`
+const sqlSelectContactIDsPage = `SELECT id FROM contacts_contact WHERE org_id = $1 AND deleted_on IS NULL AND id > $2 ORDER BY id LIMIT $3`
 
 // GetContactIDsPage returns a page of contact IDs for the given org using cursor-based pagination.
 func GetContactIDsPage(ctx context.Context, db Queryer, orgID OrgID, afterID ContactID, limit int) ([]ContactID, error) {
@@ -454,7 +454,7 @@ WITH active AS MATERIALIZED (
 SELECT a.contact_id
   FROM active a
   JOIN contacts_contact c ON c.id = a.contact_id
- WHERE a.contact_id > $2 AND c.is_active = TRUE
+ WHERE a.contact_id > $2 AND c.deleted_on IS NULL
  ORDER BY a.contact_id
  LIMIT $3`
 
@@ -582,7 +582,7 @@ LEFT JOIN (
 		contact_id
 ) t ON c.id = t.contact_id
 WHERE 
-	c.id = ANY($1) AND is_active = TRUE AND c.org_id = $2
+	c.id = ANY($1) AND c.deleted_on IS NULL AND c.org_id = $2
 ORDER BY c.id
 ) r;
 `
@@ -959,8 +959,8 @@ func insertContactAndURNs(ctx context.Context, db DBorTx, orgID OrgID, userID Us
 	// first insert our contact
 	var contactID ContactID
 	err := db.GetContext(ctx, &contactID,
-		`INSERT INTO contacts_contact (org_id, is_active, uuid, name, language, status, created_on, modified_on, created_by_id, modified_by_id) 
-		VALUES($1, TRUE, $2, $3, $4, $5, $6, $6, $7, $7)
+		`INSERT INTO contacts_contact (org_id, uuid, name, language, status, created_on, modified_on, created_by_id, modified_by_id) 
+		VALUES($1, $2, $3, $4, $5, $6, $6, $7, $7)
 		RETURNING id`,
 		orgID, core.NewContactUUID(), null.String(name), null.String(string(language)), status, createdOn, userID,
 	)
