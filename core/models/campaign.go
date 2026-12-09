@@ -236,7 +236,7 @@ SELECT ROW_TO_JSON(r) FROM (SELECT
         SELECT e.id, e.uuid, e.event_type, e.status, e.fire_version, e.start_mode, e.relative_to_id, f.key AS relative_to_key, e.offset, e.unit, e.delivery_hour, e.flow_id, e.translations, e.base_language, e.template_id, e.template_variables
           FROM campaigns_campaignevent e
           JOIN contacts_contactfield f ON f.id = e.relative_to_id
-         WHERE e.campaign_id = c.id AND e.is_active = TRUE AND f.deleted_on IS NULL
+         WHERE e.campaign_id = c.id AND e.deleted_on IS NULL AND f.deleted_on IS NULL
       ORDER BY e.relative_to_id, e.offset
     ) evs) AS points
  FROM campaigns_campaign c
@@ -294,19 +294,19 @@ const sqlEligibleContactsForCreatedOn = `
     SELECT c.id AS contact_id, c.created_on AS rel_to_value
       FROM contacts_contact c
 INNER JOIN contacts_contactgroup_contacts gc ON gc.contact_id = c.id
-     WHERE gc.contactgroup_id = $1 AND c.is_active = TRUE`
+     WHERE gc.contactgroup_id = $1 AND c.deleted_on IS NULL`
 
 const sqlEligibleContactsForLastSeenOn = `
     SELECT c.id AS contact_id, c.last_seen_on AS rel_to_value
       FROM contacts_contact c
 INNER JOIN contacts_contactgroup_contacts gc ON gc.contact_id = c.id
-    WHERE gc.contactgroup_id = $1 AND c.is_active = TRUE AND c.last_seen_on IS NOT NULL`
+    WHERE gc.contactgroup_id = $1 AND c.deleted_on IS NULL AND c.last_seen_on IS NOT NULL`
 
 const sqlEligibleContactsForField = `
     SELECT c.id AS contact_id, (c.fields->$2->>'datetime')::timestamptz AS rel_to_value
       FROM contacts_contact c
 INNER JOIN contacts_contactgroup_contacts gc ON gc.contact_id = c.id
-     WHERE gc.contactgroup_id = $1 AND c.is_active = TRUE AND (c.fields->$2->>'datetime')::timestamptz IS NOT NULL`
+     WHERE gc.contactgroup_id = $1 AND c.deleted_on IS NULL AND (c.fields->$2->>'datetime')::timestamptz IS NOT NULL`
 
 func campaignPointEligibleContacts(ctx context.Context, db *sqlx.DB, groupID GroupID, field *Field) ([]*eligibleContact, error) {
 	var query string
@@ -344,6 +344,16 @@ func campaignPointEligibleContacts(ctx context.Context, db *sqlx.DB, groupID Gro
 	}
 
 	return contacts, nil
+}
+
+// CampaignFiredTallies gets the tally amounts by field which count the given number of contacts fired for by a campaign
+// point of the given type at the given time. Contacts skipped by the point's start mode aren't counted.
+func CampaignFiredTallies(orgID OrgID, pointType PointType, count int, t time.Time) map[string]int64 {
+	typ := "msg"
+	if pointType == PointTypeFlow {
+		typ = "flow"
+	}
+	return map[string]int64{TallyField(orgID, fmt.Sprintf("%s:%s", TallyCampaignsFired, typ), t): int64(count)}
 }
 
 // GetCampaignPointTypes returns a map of point ID to point type for the given IDs

@@ -137,7 +137,7 @@ func TestIndexContactsCurrentFlow(t *testing.T) {
 	oa := testdb.Org1.Load(t, rt)
 
 	rt.DB.MustExec(`UPDATE flows_flow SET is_archived = TRUE WHERE id = $1`, testdb.PickANumber.ID)
-	rt.DB.MustExec(`UPDATE flows_flow SET is_active = FALSE WHERE id = $1`, testdb.SingleMessage.ID)
+	rt.DB.MustExec(`UPDATE flows_flow SET deleted_on = NOW() WHERE id = $1`, testdb.SingleMessage.ID)
 
 	mcs, err := models.LoadContacts(ctx, rt.DB, oa, []models.ContactID{testdb.Ann.ID, testdb.Bob.ID, testdb.Cat.ID, testdb.Dan.ID})
 	require.NoError(t, err)
@@ -236,7 +236,7 @@ func TestPruneContacts(t *testing.T) {
 	}
 
 	// release Bob in the database without deindexing him
-	rt.DB.MustExec(`UPDATE contacts_contact SET is_active = FALSE WHERE id = $1`, testdb.Bob.ID)
+	rt.DB.MustExec(`UPDATE contacts_contact SET deleted_on = NOW() WHERE id = $1`, testdb.Bob.ID)
 
 	// and index a doc for a contact which doesn't exist in the database at all
 	fakeUUID := core.ContactUUID("826a1421-2d51-45ca-a5a5-b26783d49e2c")
