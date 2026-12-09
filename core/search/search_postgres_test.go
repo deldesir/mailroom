@@ -37,7 +37,7 @@ func TestContactSearchPostgres(t *testing.T) {
 
 	// a deleted contact is invisible to searches, as it is de-indexed from Elastic
 	testdb.InsertContact(t, rt, testdb.Org1, "e5b0f1a0-1c3c-4d2b-8f5a-9f6a1a2b3c4d", "Eve", "eng", models.ContactStatusActive)
-	rt.DB.MustExec(`UPDATE contacts_contact SET is_active = FALSE WHERE uuid = 'e5b0f1a0-1c3c-4d2b-8f5a-9f6a1a2b3c4d'`)
+	rt.DB.MustExec(`UPDATE contacts_contact SET deleted_on = NOW() WHERE uuid = 'e5b0f1a0-1c3c-4d2b-8f5a-9f6a1a2b3c4d'`)
 
 	totals := []struct {
 		group  *testdb.Group
