@@ -51,11 +51,12 @@ func (p *CallbackParams) Encode() string {
 	return url.Values{"action": []string{p.Action}, "call": []string{string(p.CallUUID)}}.Encode()
 }
 
-// HangupCall hangs up the passed in call also taking care of updating the status of our call in the process
-func HangupCall(ctx context.Context, rt *runtime.Runtime, call *models.Call) (*models.ChannelLog, error) {
-	// no matter what mark our call as failed
-	defer call.SetFailed(ctx, rt.DB)
+// ErrHangupRejected is returned by HangupCall when the provider refuses to hang up the call, e.g. because it has already ended
+var ErrHangupRejected = errors.New("provider rejected hangup")
 
+// HangupCall asks the provider to hang up the passed in call, and marks it as failed if the provider did so or rejected
+// the request. Any other error leaves the call as it is, as it may still be live and the hangup worth retrying.
+func HangupCall(ctx context.Context, rt *runtime.Runtime, call *models.Call) (*models.ChannelLog, error) {
 	// load our org assets
 	oa, err := models.GetOrgAssets(ctx, rt, call.OrgID())
 	if err != nil {
@@ -84,10 +85,20 @@ func HangupCall(ctx context.Context, rt *runtime.Runtime, call *models.Call) (*m
 	}
 	if err != nil {
 		clog.Error(&svclogs.Error{Message: err.Error()})
+
+		if trace != nil && trace.Response != nil && trace.Response.StatusCode >= 400 && trace.Response.StatusCode < 500 {
+			err = fmt.Errorf("%w: %w", ErrHangupRejected, err)
+		}
 	}
 
 	if err := call.AttachLog(ctx, rt.DB, clog); err != nil {
 		slog.Error("error attaching ivr channel log", "error", err)
+	}
+
+	if err == nil || errors.Is(err, ErrHangupRejected) {
+		if err := call.SetFailed(ctx, rt.DB); err != nil {
+			return clog, fmt.Errorf("error marking call as failed: %w", err)
+		}
 	}
 
 	return clog, err
@@ -309,12 +320,13 @@ func StartCall(
 	return nil
 }
 
-// ResumeCall takes care of resuming the given call
+// ResumeCall takes care of resuming the given call. A recording that we have to download from the service is given up on
+// at the media deadline, which should leave enough of the request to handle the resume and write a response.
 func ResumeCall(
 	ctx context.Context, rt *runtime.Runtime,
 	resumeURL string, svc Service,
 	oa *models.OrgAssets, channel *models.Channel, call *models.Call, mc *models.Contact, urn urns.URN,
-	r *http.Request, w http.ResponseWriter) error {
+	mediaDeadline time.Time, r *http.Request, w http.ResponseWriter) error {
 
 	// if call doesn't have an associated session then we shouldn't be here
 	if call.SessionUUID() == "" {
@@ -387,7 +399,7 @@ func ResumeCall(
 	var svcErr error
 	switch res := ivrResume.(type) {
 	case InputResume:
-		msg, resume, svcErr, err = buildMsgResume(ctx, rt, oa, svc, channel, urn, call, flow.(*models.Flow), res)
+		msg, resume, svcErr, err = buildMsgResume(ctx, rt, oa, svc, channel, urn, call, flow.(*models.Flow), res, mediaDeadline)
 
 		// TODO find a better way to model timeouts in IVR flows.. these should be timeout events not empty messages but
 		// IVR flows don't have timeout routing
@@ -465,7 +477,9 @@ func HandleStatus(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets
 
 		// if this is an incoming call don't retry it so just fail permanently
 		if call.Direction() == models.DirectionIn {
-			call.SetFailed(ctx, rt.DB)
+			if err := call.SetFailed(ctx, rt.DB); err != nil {
+				return fmt.Errorf("error updating call status: %w", err)
+			}
 			return svc.WriteEmptyResponse(w, "no flow start found, status updated: F")
 		}
 
@@ -482,14 +496,18 @@ func HandleStatus(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets
 
 		flow := fa.(*models.Flow)
 
-		call.SetErrored(ctx, rt.DB, dates.Now(), flow.IVRRetryWait(), errorReason)
+		if err := call.SetErrored(ctx, rt.DB, dates.Now(), flow.IVRRetryWait(), errorReason); err != nil {
+			return fmt.Errorf("error updating call status: %w", err)
+		}
 
 		if call.Status() == models.CallStatusErrored {
 			return svc.WriteEmptyResponse(w, fmt.Sprintf("status updated: %s, next_attempt: %s", call.Status(), call.NextAttempt()))
 		}
 
 	} else if status == models.CallStatusFailed {
-		call.SetFailed(ctx, rt.DB)
+		if err := call.SetFailed(ctx, rt.DB); err != nil {
+			return fmt.Errorf("error updating call status: %w", err)
+		}
 	} else {
 		if duration > 0 {
 			prevDuration, err := call.UpdateStatusAndDuration(ctx, rt.DB, status, duration, time.Now())

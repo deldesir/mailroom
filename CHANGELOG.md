@@ -1,3 +1,113 @@
+## v26.3.209 (2026-12-23)
+ * Limit how long IVR callbacks wait for recordings to download
+ * Keep IVR callback logs linked when providers disconnect
+ * Retry template sync persistence once on PostgreSQL deadlock
+
+## v26.3.208 (2026-12-21)
+ * Store sessions suspended at a service request as suspended
+ * Update to goflow v0.310.0 and load agents into org assets
+ * Don't load agents whose LLM has been deleted
+
+## v26.3.207 (2026-12-17)
+ * Carry sprint state across async service requests
+ * Report contacts whose changes rolled back as skipped, and as import errors
+ * Return committed scenes from BulkCommit so callers only report on those
+ * Fix scheduled broadcast audiences, broadcast creators, per-contact broadcast evaluation and past next fires
+ * Fix last-seen campaign fires, flow start queuing, call status writes and bulk commit retries
+ * Complete batch sets on failure, release locks after timeouts and retry every throttled call
+ * Fix IVR resumes, Bandwidth parsing, Azure empty responses and Twilio received templates
+ * Require a token for org metrics and fix client errors, Android sync failures and FCM token handling
+ * Fail starts and broadcasts with a failed batch, and only treat answered Bandwidth transfers as answered
+ * Don't report an unregistered FCM token as an error
+ * Regenerate test database dump for AI agents
+ * Update gocommon to v1.102.2 and phonenumbers to v2.1.2
+
+## v26.3.206 (2026-12-17)
+ * Limit the permissions of workflow tokens
+ * Update to goflow v0.309.1 and gocommon v1.102.1
+ * Update dependencies
+
+## v26.3.205 (2026-12-17)
+ * Send Android relayer syncs with a direct FCM v1 client and forget unregistered tokens
+ * Retry transient FCM send failures and bound the size of logged error bodies
+ * Keep the FCM error when clearing a token fails
+ * Stop reading the handle_contact_event task type
+
+## v26.3.204 (2026-12-16)
+ * Queue the contact queue task as process_contact_queue
+ * Pull CI images through mirror.gcr.io
+
+## v26.3.203 (2026-12-16)
+ * Accept process_contact_queue as a name for the contact queue task
+
+## v26.3.202 (2026-12-16)
+ * Make service requests asynchronously, for the request types and orgs configured
+ * Keep background flows' requests inline, carry bulk-ness with requests, and queue them more robustly
+ * Find the session a service response is for by its UUID
+
+## v26.3.201 (2026-12-16)
+ * Carry service responses on the task which drains a contact's queue, and park the queue while a session is suspended at a service request
+ * Keep a service response when failing its session errors, retrying up to a limit
+ * Count response tries before making them, and retry putting back parked tasks
+ * Drain a contact's queue when their session is interrupted while suspended at a service request, returning the contacts as a set
+ * Abandon a service request whose response hasn't arrived after an hour
+
+## v26.3.200 (2026-12-15)
+ * Truncate non-persistent broadcasts to 1000 contacts
+ * Add a task which makes a session's service request and queues its response
+ * Respond to a request which panics, and test responding after cancellation
+ * Update to latest goflow
+
+## v26.3.199 (2026-12-15)
+ * Don't hang up ended calls when expiring voice sessions, and tolerate rejected hangups
+
+## v26.3.198 (2026-12-15)
+ * Add a contact task which continues a session with a service response
+ * Fail a voice session given a response, and test sessions whose flow is gone
+ * Update test database dump
+
+## v26.3.197 (2026-12-15)
+ * Store sessions suspended at service requests as active
+ * Restore the stubbed respond with t.Cleanup in tests
+ * Update test database dump
+
+## v26.3.196 (2026-12-14)
+ * Make service requests that sessions suspend at as tasks, within the same sprint
+ * Respond with an error when a service response can't be read, and test requests across a resume
+ * Regenerate test database dump without msgs_broadcast.is_active
+
+## v26.3.195 (2026-12-14)
+ * Stop writing is_active on broadcasts
+
+## v26.3.194 (2026-12-14)
+ * Make service requests for real sessions as tasks would, but within the sprint
+
+## v26.3.193 (2026-12-14)
+ * Update to goflow v0.306.1
+
+## v26.3.192 (2026-12-14)
+ * Set deleted_on on broadcasts deactivated when their one-off schedule fires
+
+## v26.3.191 (2026-12-11)
+ * Drop handling of the old form of daily msgsin flow tallies
+
+## v26.3.190 (2026-12-10)
+ * Only nudge a contact's queue once per drain
+
+## v26.3.189 (2026-12-10)
+ * Drain contact queues with gocommon's ContactsV1
+
+## v26.3.188 (2026-12-10)
+ * Add daily per-flow tallies of runs started and msgsin, using @ to separate the day
+ * Rename UserRoleAgent to UserRoleOperator
+
+## v26.3.187 (2026-12-10)
+ * Use gocommon's FairV3 for task queues
+
+## v26.3.186 (2026-12-10)
+ * Update to goflow v0.306.0
+ * Use a GitHub App token for CLA signatures
+
 ## v26.3.185 (2026-12-08)
  * Update to goflow v0.305.0 and reference the call on messages received during it
  * Update dependencies

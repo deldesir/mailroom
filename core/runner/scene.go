@@ -3,6 +3,7 @@ package runner
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -46,6 +47,9 @@ type Scene struct {
 	PriorRunNodes       map[core.RunUUID]core.NodeUUID
 	PriorRunStatuses    map[core.RunUUID]core.RunStatus
 	OutgoingMsgs        []*models.MsgOut
+
+	// whether the contact's waiting session has been interrupted, since DBContact still references it afterwards
+	interrupted bool
 
 	preCommits    map[PreCommitHook][]any
 	postCommits   map[PostCommitHook][]any
@@ -213,6 +217,10 @@ func (s *Scene) StartSession(ctx context.Context, rt *runtime.Runtime, oa *model
 		return fmt.Errorf("error starting contact %s in flow %s: %w", s.ContactUUID(), trigger.Flow().UUID, err)
 	}
 
+	if sprint, err = respond(ctx, rt, session, sprint); err != nil {
+		return fmt.Errorf("error responding to service requests for session %s: %w", session.UUID(), err)
+	}
+
 	if err := s.addSprint(ctx, rt, oa, session, sprint, false); err != nil {
 		return fmt.Errorf("error adding events for session %s: %w", session.UUID(), err)
 	}
@@ -222,6 +230,84 @@ func (s *Scene) StartSession(ctx context.Context, rt *runtime.Runtime, oa *model
 
 // ResumeSession resumes the passed in session
 func (s *Scene) ResumeSession(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, session *models.Session, resume flows.Resume) error {
+	fs, err := s.loadSession(ctx, rt, oa, session)
+	if err != nil || fs == nil {
+		return err
+	}
+
+	sprint, err := fs.Resume(ctx, resume)
+	if err != nil {
+		return fmt.Errorf("error resuming flow: %w", err)
+	}
+
+	if sprint, err = respond(ctx, rt, fs, sprint); err != nil {
+		return fmt.Errorf("error responding to service requests for session %s: %w", session.UUID, err)
+	}
+
+	if err := s.addSprint(ctx, rt, oa, fs, sprint, true); err != nil {
+		return fmt.Errorf("error processing events for session %s: %w", session.UUID, err)
+	}
+
+	return nil
+}
+
+// ErrResponseNotPending is returned when continuing a session with the response to a request it isn't suspended at
+var ErrResponseNotPending = errors.New("session isn't suspended at the service request")
+
+// ContinueSession continues the passed in session, suspended at a service request, with the response to that request
+func (s *Scene) ContinueSession(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, session *models.Session, requestUUID flows.ServiceRequestUUID, responseJSON []byte) error {
+	return s.continueSession(ctx, rt, oa, session, func(pending *flows.PendingRequest) *flows.ServiceResponse {
+		if pending.UUID != requestUUID {
+			return nil
+		}
+		return readServiceResponse(pending.Request, responseJSON)
+	})
+}
+
+// AbandonRequest continues the passed in session, suspended at a service request, with an error response to whichever
+// request that is, for when its response is assumed lost
+func (s *Scene) AbandonRequest(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, session *models.Session) error {
+	return s.continueSession(ctx, rt, oa, session, func(*flows.PendingRequest) *flows.ServiceResponse {
+		return &flows.ServiceResponse{Error: flows.NewServiceError("no response received", "")}
+	})
+}
+
+// continues the passed in session with the response the given function returns for its pending request, or returns
+// ErrResponseNotPending if it has none or the function returns nil
+func (s *Scene) continueSession(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, session *models.Session, responseFor func(*flows.PendingRequest) *flows.ServiceResponse) error {
+	fs, err := s.loadSession(ctx, rt, oa, session)
+	if err != nil || fs == nil {
+		return err
+	}
+
+	pending := fs.PendingRequest()
+	if pending == nil {
+		return ErrResponseNotPending
+	}
+	response := responseFor(pending)
+	if response == nil {
+		return ErrResponseNotPending
+	}
+
+	sprint, err := fs.Respond(ctx, pending.UUID, response)
+	if err != nil {
+		return fmt.Errorf("error continuing flow: %w", err)
+	}
+
+	if sprint, err = respond(ctx, rt, fs, sprint); err != nil {
+		return fmt.Errorf("error responding to service requests for session %s: %w", session.UUID, err)
+	}
+
+	if err := s.addSprint(ctx, rt, oa, fs, sprint, true); err != nil {
+		return fmt.Errorf("error processing events for session %s: %w", session.UUID, err)
+	}
+
+	return nil
+}
+
+// loads the engine session of the passed in session and records the state of its runs, so that the runs a sprint adds
+// or changes can be found. If the session's flow no longer exists, the session is failed and nil is returned.
+func (s *Scene) loadSession(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, session *models.Session) (flows.Session, error) {
 	if s.Sprint != nil {
 		panic("scene already has a sprint")
 	}
@@ -230,22 +316,22 @@ func (s *Scene) ResumeSession(ctx context.Context, rt *runtime.Runtime, oa *mode
 	_, err := oa.FlowByUUID(session.CurrentFlowUUID)
 	if err != nil {
 		if err == models.ErrNotFound {
-			// if flow doesn't exist, we can't resume, so fail the session
-			slog.Debug("unable to find flow for resume", "contact", s.ContactUUID(), "session", session.UUID, "flow", session.CurrentFlowUUID)
+			// if flow doesn't exist, the session can't go on, so fail it
+			slog.Debug("unable to find flow for session", "contact", s.ContactUUID(), "session", session.UUID, "flow", session.CurrentFlowUUID)
 
 			if err := s.InterruptWaiting(ctx, rt, oa, flows.SessionStatusFailed); err != nil {
-				return fmt.Errorf("error adding interrupt events for unresumable session %s: %w", session.UUID, err)
+				return nil, fmt.Errorf("error adding interrupt events for unresumable session %s: %w", session.UUID, err)
 			}
 
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("error loading session flow %s: %w", session.CurrentFlowUUID, err)
+		return nil, fmt.Errorf("error loading session flow %s: %w", session.CurrentFlowUUID, err)
 	}
 
 	// build our flow session
 	fs, err := session.EngineSession(ctx, rt, oa.SessionAssets(), oa.Env(), s.Contact, s.Call)
 	if err != nil {
-		return fmt.Errorf("unable to read session %s: %w", session.UUID, err)
+		return nil, fmt.Errorf("unable to read session %s: %w", session.UUID, err)
 	}
 
 	// record run modified times prior to resuming so we can figure out which runs are new or updated
@@ -261,16 +347,7 @@ func (s *Scene) ResumeSession(ctx context.Context, rt *runtime.Runtime, oa *mode
 		}
 	}
 
-	sprint, err := fs.Resume(ctx, resume)
-	if err != nil {
-		return fmt.Errorf("error resuming flow: %w", err)
-	}
-
-	if err := s.addSprint(ctx, rt, oa, fs, sprint, true); err != nil {
-		return fmt.Errorf("error processing events for session %s: %w", session.UUID, err)
-	}
-
-	return nil
+	return fs, nil
 }
 
 func (s *Scene) ApplyModifier(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, mod flows.Modifier, userID models.UserID, via models.Via) error {
@@ -319,7 +396,8 @@ func (s *Scene) AddNotifications(notifications ...*models.Notification) {
 
 // Commit commits this scene's events
 func (s *Scene) Commit(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets) error {
-	return BulkCommit(ctx, rt, oa, []*Scene{s})
+	_, err := BulkCommit(ctx, rt, oa, []*Scene{s})
+	return err
 }
 
 // CreateScenes creates scenes for the given contact ids
@@ -403,10 +481,11 @@ func LockAndLoad(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets,
 	return allScenes, remaining, unlockAll, nil
 }
 
-// BulkCommit commits the passed in scenes in a single transaction. If that fails, it retries committing each scene one at a time.
-func BulkCommit(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, scenes []*Scene) error {
+// BulkCommit commits the passed in scenes in a single transaction. If that fails, it retries committing each scene one
+// at a time, skipping any that fail, and returns the scenes that committed, so callers report only on those.
+func BulkCommit(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, scenes []*Scene) ([]*Scene, error) {
 	if len(scenes) == 0 {
-		return nil // nothing to do
+		return nil, nil // nothing to do
 	}
 
 	txCTX, cancel := context.WithTimeout(ctx, commitTimeout*time.Duration(len(scenes)))
@@ -414,12 +493,12 @@ func BulkCommit(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, 
 
 	tx, err := rt.DB.BeginTxx(txCTX, nil)
 	if err != nil {
-		return fmt.Errorf("error starting transaction for bulk scene commit: %w", err)
+		return nil, fmt.Errorf("error starting transaction for bulk scene commit: %w", err)
 	}
 
 	if err := ExecutePreCommitHooks(ctx, rt, tx, oa, scenes); err != nil {
 		tx.Rollback()
-		return fmt.Errorf("error executing scene pre commit hooks: %w", err)
+		return nil, fmt.Errorf("error executing scene pre commit hooks: %w", err)
 	}
 
 	// the scenes that actually committed - all of them on the happy path, or just those whose individual retry
@@ -440,15 +519,18 @@ func BulkCommit(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, 
 
 			tx, err := rt.DB.BeginTxx(txCTX, nil)
 			if err != nil {
-				return fmt.Errorf("error starting transaction for retry: %w", err)
+				return committed, fmt.Errorf("error starting transaction for retry: %w", err)
 			}
 
 			// this attempt re-runs the pre-commit hooks, which re-record this scene's notifications, so clear the
 			// rolled-back bulk attempt's first - otherwise we'd publish a notification whose row no longer exists
 			scene.notifications = nil
 
+			// a failing scene mustn't stop the others committing, or the post-commit work of those already committed
 			if err := ExecutePreCommitHooks(ctx, rt, tx, oa, []*Scene{scene}); err != nil {
-				return fmt.Errorf("error applying scene pre commit hooks: %w", err)
+				tx.Rollback()
+				slog.Error("error applying scene pre commit hooks", "error", err, "contact", scene.ContactUUID())
+				continue
 			}
 
 			if err := tx.Commit(); err != nil {
@@ -458,6 +540,11 @@ func BulkCommit(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, 
 			}
 
 			committed = append(committed, scene)
+		}
+
+		// only an error if nothing committed, since callers retrying would otherwise redo the committed scenes
+		if len(committed) == 0 {
+			return nil, fmt.Errorf("error committing scenes: %w", err)
 		}
 	}
 
@@ -475,7 +562,7 @@ func BulkCommit(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, 
 			// nanoRP: Dynamo (AWS) is optional/off by default — only queue to the history writer when enabled
 			if rt.Dynamo.Enabled() {
 				if _, err := rt.Dynamo.History.Queue(evt); err != nil {
-					return fmt.Errorf("error queuing scene event to writer: %w", err)
+					return committed, fmt.Errorf("error queuing scene event to writer: %w", err)
 				}
 			}
 		}
@@ -518,8 +605,8 @@ func BulkCommit(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, 
 	// likewise only run post-commit hooks (sending messages, queuing tasks, search indexing) for scenes that committed
 	// - a rolled-back scene has no persisted rows for them to act on
 	if err := ExecutePostCommitHooks(ctx, rt, oa, committed); err != nil {
-		return fmt.Errorf("error processing post commit hooks: %w", err)
+		return committed, fmt.Errorf("error processing post commit hooks: %w", err)
 	}
 
-	return nil
+	return committed, nil
 }

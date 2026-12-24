@@ -6,11 +6,12 @@ import (
 	"log/slog"
 	"time"
 
+	gqueues "github.com/nyaruka/gocommon/queues"
 	"github.com/nyaruka/gocommon/uuids"
 	"github.com/nyaruka/goflow/utils"
 	"github.com/nyaruka/mailroom/v26/core/models"
+	"github.com/nyaruka/mailroom/v26/core/runner"
 	"github.com/nyaruka/mailroom/v26/runtime"
-	"github.com/nyaruka/mailroom/v26/utils/queues"
 )
 
 // tasks that take longer than this are logged as errors - set slightly below the maximum stop
@@ -33,7 +34,7 @@ func RegisterType(name string, initFunc func() Task) {
 }
 
 // TaskID is the unique ID assigned to a task when it's queued
-type TaskID = queues.TaskID
+type TaskID = gqueues.TaskID
 
 // BatchTask is embedded by tasks which are one batch of work split out from an owning task or object. BatchOwnerUUID
 // identifies that owner: the UUID of the parent object where there is one (flow start, broadcast), and otherwise the
@@ -91,6 +92,12 @@ func (b *BatchTask) RecordComplete(ctx context.Context, rt *runtime.Runtime, tas
 	return b.TotalBatches > 0 && completed >= b.TotalBatches
 }
 
+// completionCtx returns a context for the bookkeeping a batch task does after its work, which has to happen even if
+// that work failed by running out the task's own context - otherwise its set would never be seen to complete.
+func completionCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+}
+
 // Task is the common interface for all task types
 type Task interface {
 	Type() string
@@ -105,7 +112,7 @@ type Task interface {
 }
 
 // Performs a raw task popped from a queue
-func Perform(ctx context.Context, rt *runtime.Runtime, task *queues.Task) error {
+func Perform(ctx context.Context, rt *runtime.Runtime, task *runtime.QueuedTask) error {
 	// decode our task body
 	typedTask, err := ReadTask(task.Type, task.Task)
 	if err != nil {
@@ -115,6 +122,10 @@ func Perform(ctx context.Context, rt *runtime.Runtime, task *queues.Task) error 
 	oa, err := models.GetOrgAssetsWithRefresh(ctx, rt, models.OrgID(task.OwnerID), typedTask.WithAssets())
 	if err != nil {
 		return fmt.Errorf("error loading org assets: %w", err)
+	}
+
+	if task.Queue == fmt.Sprint(rt.Queues.Throttled) || task.Queue == fmt.Sprint(rt.Queues.Batch) {
+		ctx = runner.WithBulk(ctx)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, typedTask.Timeout())
@@ -132,7 +143,7 @@ func Perform(ctx context.Context, rt *runtime.Runtime, task *queues.Task) error 
 }
 
 // Queue adds the given task to the given queue
-func Queue(ctx context.Context, rt *runtime.Runtime, q queues.Fair, orgID models.OrgID, task Task, priority bool) error {
+func Queue(ctx context.Context, rt *runtime.Runtime, q runtime.TaskQueue, orgID models.OrgID, task Task, priority bool) error {
 	vc := rt.VK.Get()
 	defer vc.Close()
 

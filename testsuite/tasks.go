@@ -15,7 +15,6 @@ import (
 	"github.com/nyaruka/mailroom/v26/core/tasks/ctasks"
 	"github.com/nyaruka/mailroom/v26/runtime"
 	"github.com/nyaruka/mailroom/v26/testsuite/testdb"
-	"github.com/nyaruka/mailroom/v26/utils/queues"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,14 +32,21 @@ func QueueContactTask(t *testing.T, rt *runtime.Runtime, org *testdb.Org, contac
 	require.NoError(t, err)
 }
 
-func CurrentTasks(t *testing.T, rt *runtime.Runtime, qname string) map[models.OrgID][]*queues.Task {
+// QueueServiceResponse queues the given response to be handled for the given contact, as the task that makes its
+// request does
+func QueueServiceResponse(t *testing.T, rt *runtime.Runtime, org *testdb.Org, contact *testdb.Contact, response *ctasks.ServiceResponded) {
+	err := tasks.Queue(t.Context(), rt, rt.Queues.Realtime, org.ID, &tasks.ProcessContactQueue{ContactID: contact.ID, Response: response}, false)
+	require.NoError(t, err)
+}
+
+func CurrentTasks(t *testing.T, rt *runtime.Runtime, qname string) map[models.OrgID][]*runtime.QueuedTask {
 	vc := rt.VK.Get()
 	defer vc.Close()
 
 	queued, err := valkey.Ints(vc.Do("ZRANGE", fmt.Sprintf("{tasks:%s}:queued", qname), 0, -1))
 	require.NoError(t, err)
 
-	tasks := make(map[models.OrgID][]*queues.Task)
+	tasks := make(map[models.OrgID][]*runtime.QueuedTask)
 	for _, orgID := range queued {
 		tasks1, err := valkey.Strings(vc.Do("LRANGE", fmt.Sprintf("{tasks:%s}:o:%d/1", qname, orgID), 0, -1))
 		require.NoError(t, err)
@@ -48,12 +54,12 @@ func CurrentTasks(t *testing.T, rt *runtime.Runtime, qname string) map[models.Or
 		tasks0, err := valkey.Strings(vc.Do("LRANGE", fmt.Sprintf("{tasks:%s}:o:%d/0", qname, orgID), 0, -1))
 		require.NoError(t, err)
 
-		orgTasks := make([]*queues.Task, len(tasks1)+len(tasks0))
+		orgTasks := make([]*runtime.QueuedTask, len(tasks1)+len(tasks0))
 
 		for i, rawTask := range slices.Concat(tasks1, tasks0) {
 			parts := bytes.SplitN([]byte(rawTask), []byte("|"), 2) // split into id and task json
 
-			task := &queues.Task{}
+			task := &runtime.QueuedTask{}
 			jsonx.MustUnmarshal(parts[1], task)
 			orgTasks[i] = task
 		}
@@ -74,7 +80,7 @@ func GetQueuedTasks(t *testing.T, rt *runtime.Runtime) map[string][]TaskInfo {
 
 	actual := make(map[string][]TaskInfo)
 
-	for _, qname := range []string{"realtime", "batch", "throttled"} {
+	for _, qname := range []string{"realtime", "batch", "throttled", "requests"} {
 		for orgID, oTasks := range CurrentTasks(t, rt, qname) {
 			key := fmt.Sprintf("%s/%d", qname, orgID)
 			actual[key] = make([]TaskInfo, len(oTasks))
@@ -117,12 +123,12 @@ func drainTasks(t *testing.T, rt *runtime.Runtime, perform bool, qnames ...strin
 	vc := rt.VK.Get()
 	defer vc.Close()
 
-	var task *queues.Task
+	var task *runtime.QueuedTask
 	var err error
 	counts := make(map[string]int)
 
-	var qs []queues.Fair
-	for _, q := range []queues.Fair{rt.Queues.Realtime, rt.Queues.Batch, rt.Queues.Throttled} {
+	var qs []runtime.TaskQueue
+	for _, q := range rt.Queues.Tasks() {
 		if len(qnames) == 0 || slices.Contains(qnames, fmt.Sprint(q)) {
 			qs = append(qs, q)
 		}
@@ -130,7 +136,7 @@ func drainTasks(t *testing.T, rt *runtime.Runtime, perform bool, qnames ...strin
 
 	for {
 		// look for a task in the queues
-		var q queues.Fair
+		var q runtime.TaskQueue
 		for _, q = range qs {
 			task, err = q.Pop(t.Context(), vc)
 			require.NoError(t, err)

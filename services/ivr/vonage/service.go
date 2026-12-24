@@ -157,8 +157,8 @@ func (s *service) URNForRequest(r *http.Request) (urns.URN, error) {
 	return urns.ParsePhone("+"+urn, "", true, false)
 }
 
-func (s *service) DownloadMedia(url string) (*http.Response, error) {
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+func (s *service) DownloadMedia(ctx context.Context, url string) (*http.Response, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	token, err := s.generateToken()
 	if err != nil {
 		return nil, fmt.Errorf("error generating jwt token: %w", err)
@@ -239,7 +239,7 @@ func (s *service) PreprocessStatus(ctx context.Context, rt *runtime.Runtime, r *
 
 		resumeURL += "&dial_status=" + status
 		resumeURL += "&dial_duration=" + duration
-		resumeURL += "&sig=" + s.calculateSignature(resumeURL)
+		resumeURL += "&sig=" + url.QueryEscape(s.calculateSignature(resumeURL))
 
 		nxBody := map[string]any{
 			"action": "transfer",

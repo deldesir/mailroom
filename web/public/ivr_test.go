@@ -1,12 +1,15 @@
 package public_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +22,7 @@ import (
 	"github.com/nyaruka/gocommon/jsonx"
 	"github.com/nyaruka/gocommon/svclogs"
 	"github.com/nyaruka/goflow/test"
+	"github.com/nyaruka/mailroom/v26/core/ivr"
 	"github.com/nyaruka/mailroom/v26/core/models"
 	"github.com/nyaruka/mailroom/v26/core/runner/clocks"
 	_ "github.com/nyaruka/mailroom/v26/core/runner/handlers"
@@ -138,7 +142,7 @@ func TestTwilioIVR(t *testing.T) {
 	segments := maps.Clone(tallies)
 	maps.DeleteFunc(segments, func(f, _ string) bool { return !strings.HasPrefix(f, fmt.Sprintf("F%d|segment:", testdb.IVRFlow.ID)) })
 	assert.NotEmpty(t, segments)
-	assert.Equal(t, "5", tallies[fmt.Sprintf("F%d|msgsin:date:2025-05-04", testdb.IVRFlow.ID)])
+	assert.Equal(t, "5", tallies[fmt.Sprintf("F%d|msgsin:date@2025-05-04", testdb.IVRFlow.ID)])
 	maps.DeleteFunc(tallies, func(f, _ string) bool { return strings.HasPrefix(f, "F") })
 	assert.Equal(t, map[string]string{
 		"C10000|callmins:in@2025-05-04":  "2",
@@ -373,4 +377,53 @@ func TestIVRIncomingSuspended(t *testing.T) {
 
 	assertdb.Query(t, rt.DB, `SELECT count(*) FROM ivr_call`).Returns(0)
 	assertdb.Query(t, rt.DB, `SELECT count(*) FROM flows_flowsession`).Returns(0)
+}
+
+func TestIVRCallbackForOtherChannel(t *testing.T) {
+	_, rt := testsuite.Runtime(t)
+	startServer(t, rt)
+
+	twiml.IgnoreSignatures = true
+	defer func() { twiml.IgnoreSignatures = false }()
+
+	// a call on another of the workspace's Twilio channels
+	other := testdb.InsertChannel(t, rt, testdb.Org1, "T", "Twilio 2", "+12065551213", []string{"tel"}, "CA", map[string]any{"account_sid": "sid", "auth_token": "sesame"})
+	call := testdb.InsertCall(t, rt, testdb.Org1, other, testdb.Ann)
+
+	url := fmt.Sprintf("http://localhost:%d/mr/ivr/c/%s/handle?action=status&call=%s", rt.Config.InternetPort, testdb.TwilioChannel.UUID, call.UUID)
+	resp, err := http.Post(url, "application/x-www-form-urlencoded", strings.NewReader("CallSid=ext1&CallStatus=completed&CallDuration=10"))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, 500, resp.StatusCode)
+	assertdb.Query(t, rt.DB, `SELECT status FROM ivr_call WHERE id = $1`, call.ID).Returns("I")
+}
+
+func TestIVRLogAfterDisconnect(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+	prev := twiml.IgnoreSignatures
+	twiml.IgnoreSignatures = true
+	defer func() { twiml.IgnoreSignatures = prev }()
+
+	ch := testdb.TwilioChannel
+	row := testdb.InsertCall(t, rt, testdb.Org1, ch, testdb.Ann)
+	call, err := models.GetCallByUUID(ctx, rt.DB, testdb.Org1.ID, row.UUID)
+	require.NoError(t, err)
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	url := fmt.Sprintf("https://mailroom.io/mr/ivr/c/%s/handle", ch.UUID)
+	req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, url, nil)
+	req.SetPathValue("uuid", string(ch.UUID))
+	callbackErr := errors.New("callback failed")
+	handler := public.NewIVRHandler(func(ctx context.Context, _ *runtime.Runtime, _ *models.OrgAssets,
+		_ *models.Channel, _ ivr.Service, _ *http.Request, w http.ResponseWriter) (*models.Call, error) {
+		w.WriteHeader(http.StatusBadRequest)
+		cancel()
+		assert.ErrorIs(t, ctx.Err(), context.Canceled)
+		return call, callbackErr
+	}, models.ChannelLogTypeIVRCallback)
+
+	require.ErrorIs(t, handler(reqCtx, rt, req, httptest.NewRecorder()), callbackErr)
+	require.Len(t, getCallLogs(t, rt, ch), 1)
 }

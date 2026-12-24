@@ -57,25 +57,35 @@ func buildDialResume(resume DialResume) (flows.Resume, error, error) {
 	return resumes.NewDial(events.NewDialEnded(core.NewDial(resume.Status, resume.Duration))), nil, nil
 }
 
-func buildMsgResume(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, svc Service, channel *models.Channel, urn urns.URN, call *models.Call, flow *models.Flow, resume InputResume) (*models.MsgInRef, flows.Resume, error, error) {
+func buildMsgResume(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets, svc Service, channel *models.Channel, urn urns.URN, call *models.Call, flow *models.Flow, resume InputResume, mediaDeadline time.Time) (*models.MsgInRef, flows.Resume, error, error) {
 	// our msg UUID
 	msgUUID := events.NewEventUUID()
 
 	// we have an attachment, download it locally
 	if resume.Attachment != NilAttachment {
+		// also bounds reading the body, so has to outlive the retries
+		mediaCtx, cancel := context.WithDeadline(ctx, mediaDeadline)
+		defer cancel()
+
 		var err error
 		var resp *http.Response
 		for retry := 0; retry < 45; retry++ {
-			resp, err = svc.DownloadMedia(resume.Attachment.URL())
+			resp, err = svc.DownloadMedia(mediaCtx, resume.Attachment.URL())
 			if err == nil && resp.StatusCode == 200 {
 				break
 			}
-			time.Sleep(time.Second)
 
 			if resp != nil {
 				slog.Info("retrying download of attachment", "retry", retry, "status", resp.StatusCode, "url", resume.Attachment.URL())
+				resp.Body.Close()
 			} else {
 				slog.Info("retrying download of attachment", "error", err, "retry", retry, "url", resume.Attachment.URL())
+			}
+
+			select {
+			case <-mediaCtx.Done():
+				return nil, nil, fmt.Errorf("error downloading attachment, ending call: %w", mediaCtx.Err()), nil
+			case <-time.After(time.Second):
 			}
 		}
 
@@ -83,9 +93,11 @@ func buildMsgResume(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAsse
 			return nil, nil, fmt.Errorf("error downloading attachment, ending call: %w", err), nil
 		}
 
-		if resp == nil {
+		// the last attempt's body was an error page (already closed) rather than the recording
+		if resp == nil || resp.StatusCode != 200 {
 			return nil, nil, fmt.Errorf("unable to download attachment, ending call"), nil
 		}
+		defer resp.Body.Close()
 
 		// filename is based on our org id and msg UUID
 		filename := string(msgUUID) + path.Ext(resume.Attachment.URL())
