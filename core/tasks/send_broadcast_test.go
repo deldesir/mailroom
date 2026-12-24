@@ -2,6 +2,7 @@ package tasks_test
 
 import (
 	"bytes"
+	"context"
 	"testing"
 	"time"
 
@@ -18,9 +19,9 @@ import (
 	"github.com/nyaruka/mailroom/v26/core/models"
 	_ "github.com/nyaruka/mailroom/v26/core/runner/handlers"
 	"github.com/nyaruka/mailroom/v26/core/tasks"
+	"github.com/nyaruka/mailroom/v26/runtime"
 	"github.com/nyaruka/mailroom/v26/testsuite"
 	"github.com/nyaruka/mailroom/v26/testsuite/testdb"
-	"github.com/nyaruka/mailroom/v26/utils/queues"
 	"github.com/nyaruka/vkutil/assertvk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,7 +53,7 @@ func TestBroadcastsFromEvents(t *testing.T) {
 		groups             []*assets.GroupReference
 		contacts           []*core.ContactReference
 		urns               []urns.URN
-		queue              queues.Fair
+		queue              runtime.TaskQueue
 		expectedBatchCount int
 		expectedMsgCount   int
 		expectedMsgText    string
@@ -244,7 +245,7 @@ func TestSendBroadcastTask(t *testing.T) {
 		query           string
 		exclusions      models.Exclusions
 		createdByID     models.UserID
-		queue           queues.Fair
+		queue           runtime.TaskQueue
 		expectedBatches int
 		expectedMsgs    map[string]int
 	}{
@@ -270,7 +271,7 @@ func TestSendBroadcastTask(t *testing.T) {
 			expressions:     true,
 			contactIDs:      []models.ContactID{testdb.Ann.ID},
 			exclusions:      models.NoExclusions,
-			createdByID:     testdb.Agent.ID,
+			createdByID:     testdb.Operator.ID,
 			queue:           rt.Queues.Realtime,
 			expectedBatches: 1,
 			expectedMsgs:    map[string]int{"hi Ann from TextIt goflow URN: tel:+12065550100 Gender: F": 1},
@@ -375,4 +376,66 @@ func TestSendBroadcastTaskSuspended(t *testing.T) {
 	assertdb.Query(t, rt.DB, `SELECT status FROM msgs_broadcast WHERE id = $1`, bcast1.ID).Returns("F")
 	assertdb.Query(t, rt.DB, `SELECT status FROM msgs_broadcast WHERE id = $1`, bcast2.ID).Returns("F")
 	assertdb.Query(t, rt.DB, `SELECT count(*) FROM msgs_msg`).Returns(0)
+}
+
+func TestSendBroadcastTaskNonPersistentLimit(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+
+	defer func(l int) { tasks.NonPersistentBroadcastLimit = l }(tasks.NonPersistentBroadcastLimit)
+	tasks.NonPersistentBroadcastLimit = 2
+
+	testsuite.IndexContacts(t, rt)
+
+	contactIDs := []models.ContactID{testdb.Ann.ID, testdb.Bob.ID, testdb.Cat.ID}
+	newBroadcast := func(text, query string) *models.Broadcast {
+		var ids []models.ContactID
+		if query == "" {
+			ids = contactIDs
+		}
+		return models.NewBroadcast(testdb.Org1.ID, core.BroadcastTranslations{"eng": {Text: text}}, "eng", false, nil, ids, nil, query, models.NoExclusions, testdb.Admin.ID)
+	}
+
+	// non-persistent broadcasts are truncated to the limit, whether to explicit contacts or a query
+	err := tasks.Queue(ctx, rt, rt.Queues.Batch, testdb.Org1.ID, &tasks.SendBroadcast{Broadcast: newBroadcast("flow", "")}, false)
+	require.NoError(t, err)
+	err = tasks.Queue(ctx, rt, rt.Queues.Batch, testdb.Org1.ID, &tasks.SendBroadcast{Broadcast: newBroadcast("flow query", "name = Ann OR name = Cat OR name = Bob")}, false)
+	require.NoError(t, err)
+
+	// a persistent broadcast isn't
+	persisted := newBroadcast("persisted", "")
+	require.NoError(t, models.InsertBroadcast(ctx, rt.DB, persisted))
+	err = tasks.Queue(ctx, rt, rt.Queues.Batch, testdb.Org1.ID, &tasks.SendBroadcast{Broadcast: persisted}, false)
+	require.NoError(t, err)
+
+	testsuite.FlushTasks(t, rt)
+
+	assertdb.Query(t, rt.DB, `SELECT count(*) FROM msgs_msg WHERE text = 'flow'`).Returns(2)
+	assertdb.Query(t, rt.DB, `SELECT count(*) FROM msgs_msg WHERE text = 'flow query'`).Returns(2)
+	assertdb.Query(t, rt.DB, `SELECT count(*) FROM msgs_msg WHERE text = 'persisted'`).Returns(3)
+}
+
+func TestSendBroadcastBatchFailure(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+
+	oa, err := models.GetOrgAssets(ctx, rt, testdb.Org1.ID)
+	require.NoError(t, err)
+
+	bcast := models.NewBroadcast(testdb.Org1.ID, core.BroadcastTranslations{"eng": {Text: "hi"}}, "eng", false, nil, []models.ContactID{testdb.Ann.ID}, nil, "", models.NoExclusions, testdb.Admin.ID)
+	ownerUUID := uuids.UUID(bcast.UUID)
+
+	tasks.RecordQueued(ctx, rt, ownerUUID, &tasks.BatchInfo{Type: tasks.TypeSendBroadcastBatch, OrgID: testdb.Org1.ID, Total: 1})
+
+	task := &tasks.SendBroadcastBatch{
+		BatchTask:      tasks.BatchTask{BatchOwnerUUID: ownerUUID, TotalBatches: 1},
+		BroadcastBatch: bcast.CreateBatch([]models.ContactID{testdb.Ann.ID}, nil),
+	}
+
+	// batch fails by running out its context but is still recorded as complete
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.Error(t, task.Perform(cancelled, rt, oa, testTaskID))
+
+	inFlight, err := tasks.GetBatchTasks(ctx, rt.VK, 10)
+	require.NoError(t, err)
+	assert.Len(t, inFlight, 0)
 }

@@ -11,7 +11,9 @@ import (
 	"github.com/nyaruka/gocommon/random"
 	"github.com/nyaruka/goflow/assets"
 	"github.com/nyaruka/goflow/core"
+	"github.com/nyaruka/goflow/core/events"
 	"github.com/nyaruka/goflow/flows"
+	"github.com/nyaruka/goflow/flows/resumes"
 	"github.com/nyaruka/goflow/test"
 	"github.com/nyaruka/mailroom/v26/core/models"
 	"github.com/nyaruka/mailroom/v26/runtime"
@@ -137,6 +139,35 @@ func TestEngineSession(t *testing.T) {
 	assert.ErrorContains(t, err, "session call doesn't match provided")
 }
 
+func TestGetSessionStatus(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+
+	waitingUUID := testdb.InsertWaitingSession(t, rt, testdb.Org1, testdb.Ann, models.FlowTypeMessaging, nil, testdb.Favorites)
+	suspendedUUID := testdb.InsertFlowSession(t, rt, testdb.Bob, models.FlowTypeMessaging, models.SessionStatusSuspended, nil, testdb.Favorites)
+
+	suspendedOn := time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC)
+	rt.DB.MustExec(`UPDATE flows_flowsession SET suspended_on = $2 WHERE uuid = $1`, suspendedUUID, suspendedOn)
+
+	for _, tc := range []struct {
+		uuid                core.SessionUUID
+		expectedStatus      models.SessionStatus
+		expectedSuspendedOn *time.Time
+	}{
+		{waitingUUID, models.SessionStatusWaiting, nil},
+		{suspendedUUID, models.SessionStatusSuspended, &suspendedOn},
+		{"0199e5b2-1d1f-7ad0-8d8d-ec5cc4a5d2a5", "", nil},
+	} {
+		status, suspendedOn, err := models.GetSessionStatus(ctx, rt.DB, tc.uuid)
+		assert.NoError(t, err)
+		assert.Equal(t, tc.expectedStatus, status, "status mismatch for session %s", tc.uuid)
+		if tc.expectedSuspendedOn != nil {
+			assert.True(t, tc.expectedSuspendedOn.Equal(*suspendedOn), "suspended on mismatch for session %s", tc.uuid)
+		} else {
+			assert.Nil(t, suspendedOn, "suspended on mismatch for session %s", tc.uuid)
+		}
+	}
+}
+
 func TestGetContactWaitingSession(t *testing.T) {
 	ctx, rt := testsuite.Runtime(t)
 
@@ -151,6 +182,79 @@ func TestGetContactWaitingSession(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, session)
 	assert.Equal(t, sessionUUID, session.UUID)
+
+	// a contact whose current session is suspended at a service request has no waiting session
+	suspendedUUID := testdb.InsertFlowSession(t, rt, testdb.Bob, models.FlowTypeMessaging, models.SessionStatusSuspended, nil, testdb.Favorites)
+	rt.DB.MustExec(`UPDATE contacts_contact SET current_session_uuid = $2 WHERE id = $1`, testdb.Bob.ID, suspendedUUID)
+	mc, _, _ = testdb.Bob.Load(t, rt, oa)
+
+	session, err = models.GetContactWaitingSession(ctx, rt, oa, mc)
+	assert.NoError(t, err)
+	assert.Nil(t, session)
+}
+
+func TestGetContactSuspendedSession(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+
+	testdb.InsertWaitingSession(t, rt, testdb.Org1, testdb.Ann, models.FlowTypeMessaging, nil, testdb.Favorites)
+	suspendedUUID := testdb.InsertFlowSession(t, rt, testdb.Bob, models.FlowTypeMessaging, models.SessionStatusSuspended, nil, testdb.Favorites)
+	rt.DB.MustExec(`UPDATE contacts_contact SET current_session_uuid = $2 WHERE id = $1`, testdb.Bob.ID, suspendedUUID)
+
+	oa := testdb.Org1.Load(t, rt)
+	ann, _, _ := testdb.Ann.Load(t, rt, oa)
+	bob, _, _ := testdb.Bob.Load(t, rt, oa)
+	cat, _, _ := testdb.Cat.Load(t, rt, oa)
+
+	session, err := models.GetContactSuspendedSession(ctx, rt, oa, bob)
+	assert.NoError(t, err)
+	if assert.NotNil(t, session) {
+		assert.Equal(t, suspendedUUID, session.UUID)
+		assert.Equal(t, models.SessionStatusSuspended, session.Status)
+	}
+
+	// a waiting session isn't suspended
+	session, err = models.GetContactSuspendedSession(ctx, rt, oa, ann)
+	assert.NoError(t, err)
+	assert.Nil(t, session)
+
+	// and neither is no session
+	session, err = models.GetContactSuspendedSession(ctx, rt, oa, cat)
+	assert.NoError(t, err)
+	assert.Nil(t, session)
+}
+
+func TestGetContactSessionIfSuspended(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+
+	waitingUUID := testdb.InsertWaitingSession(t, rt, testdb.Org1, testdb.Ann, models.FlowTypeMessaging, nil, testdb.Favorites)
+	suspendedUUID := testdb.InsertFlowSession(t, rt, testdb.Bob, models.FlowTypeMessaging, models.SessionStatusSuspended, nil, testdb.Favorites)
+
+	oa := testdb.Org1.Load(t, rt)
+	ann, _, _ := testdb.Ann.Load(t, rt, oa)
+	bob, _, _ := testdb.Bob.Load(t, rt, oa)
+
+	// found whether or not it's the contact's current session
+	session, err := models.GetContactSessionIfSuspended(ctx, rt, bob, suspendedUUID)
+	assert.NoError(t, err)
+	if assert.NotNil(t, session) {
+		assert.Equal(t, suspendedUUID, session.UUID)
+		assert.Equal(t, models.SessionStatusSuspended, session.Status)
+	}
+
+	// but not if it's another contact's
+	session, err = models.GetContactSessionIfSuspended(ctx, rt, ann, suspendedUUID)
+	assert.NoError(t, err)
+	assert.Nil(t, session)
+
+	// or isn't suspended
+	session, err = models.GetContactSessionIfSuspended(ctx, rt, ann, waitingUUID)
+	assert.NoError(t, err)
+	assert.Nil(t, session)
+
+	// or doesn't exist
+	session, err = models.GetContactSessionIfSuspended(ctx, rt, ann, "f3d0d6f6-9c4c-4a3e-8f0e-6d5b1a2c3d4e")
+	assert.NoError(t, err)
+	assert.Nil(t, session)
 }
 
 func TestIsCurrentSession(t *testing.T) {
@@ -189,9 +293,10 @@ func TestInterruptContacts(t *testing.T) {
 	tx := rt.DB.MustBegin()
 
 	// noop if no contacts
-	tallies, err := models.InterruptContacts(ctx, tx, []*models.Contact{}, flows.SessionStatusInterrupted)
+	tallies, suspended, err := models.InterruptContacts(ctx, tx, []*models.Contact{}, flows.SessionStatusInterrupted)
 	require.NoError(t, err)
 	assert.Empty(t, tallies)
+	assert.Empty(t, suspended)
 	require.NoError(t, tx.Commit())
 
 	assertSessionAndRunStatus(t, rt, session1UUID, models.SessionStatusCompleted)
@@ -209,23 +314,27 @@ func TestInterruptContacts(t *testing.T) {
 
 	tx = rt.DB.MustBegin()
 
-	tallies, err = models.InterruptContacts(ctx, tx, []*models.Contact{ann}, flows.SessionStatusFailed)
+	tallies, suspended, err = models.InterruptContacts(ctx, tx, []*models.Contact{ann}, flows.SessionStatusFailed)
 	require.NoError(t, err)
 	assert.Equal(t, map[models.ContactID]map[string]int64{testdb.Ann.ID: {
 		"F10000|node:ByuVs2HDTg6N0et0gQg_lA": -1,
 		"F10000|status:W":                    -1,
 		"F10000|status:F":                    1,
 	}}, tallies)
+	assert.Empty(t, suspended)
 	require.NoError(t, tx.Commit())
 
-	// Bob's run is active rather than waiting, which is still exited and its tallies moved from that status
+	// Bob's session is suspended at a service request, with an active run, which is still interrupted and its run's
+	// tallies moved from that status
+	rt.DB.MustExec(`UPDATE flows_flowsession SET status = 'S' WHERE uuid = $1`, session3UUID)
 	rt.DB.MustExec(`UPDATE flows_flowrun SET status = 'A' WHERE uuid = $1`, run3UUID)
 
 	tx = rt.DB.MustBegin()
 
-	tallies, err = models.InterruptContacts(ctx, tx, []*models.Contact{bob}, flows.SessionStatusInterrupted)
+	tallies, suspended, err = models.InterruptContacts(ctx, tx, []*models.Contact{bob}, flows.SessionStatusInterrupted)
 	require.NoError(t, err)
 	assert.Equal(t, map[models.ContactID]map[string]int64{testdb.Bob.ID: {"F10000|status:A": -1, "F10000|status:I": 1}}, tallies)
+	assert.Equal(t, map[models.ContactID]bool{testdb.Bob.ID: true}, suspended)
 	require.NoError(t, tx.Commit())
 
 	assertSessionAndRunStatus(t, rt, session1UUID, models.SessionStatusCompleted) // wasn't waiting
@@ -265,4 +374,34 @@ func insertSessionAndRun(t *testing.T, rt *runtime.Runtime, contact *testdb.Cont
 func assertSessionAndRunStatus(t *testing.T, rt *runtime.Runtime, sessionUUID core.SessionUUID, status models.SessionStatus) {
 	assertdb.Query(t, rt.DB, `SELECT status FROM flows_flowsession WHERE uuid = $1`, sessionUUID).Columns(map[string]any{"status": string(status)})
 	assertdb.Query(t, rt.DB, `SELECT status FROM flows_flowrun WHERE session_uuid = $1`, sessionUUID).Columns(map[string]any{"status": string(status)})
+}
+
+func TestCurrentRun(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+
+	testFlows := testdb.ImportFlows(t, rt, testdb.Org1, "../runner/testdata/service_requests.json")
+	flow := testFlows[0]
+
+	oa, err := models.GetOrgAssetsWithRefresh(ctx, rt, testdb.Org1.ID, models.RefreshFlows)
+	require.NoError(t, err)
+
+	// a session suspended at a service request is in the run making it
+	_, suspended, _ := test.NewSessionBuilder().WithAssets(oa.SessionAssets()).WithFlow(flow.UUID).
+		WithContact(testdb.Bob.UUID, core.ContactID(testdb.Bob.ID), "Bob", "eng", "").KeepSuspended().MustBuild()
+	require.Equal(t, flows.SessionStatusSuspended, suspended.Status())
+	assert.Equal(t, suspended.Runs()[0], models.CurrentRun(suspended))
+
+	// a waiting session is in its waiting run
+	_, waiting, _ := test.NewSessionBuilder().WithAssets(oa.SessionAssets()).WithFlow(flow.UUID).
+		WithContact(testdb.Bob.UUID, core.ContactID(testdb.Bob.ID), "Bob", "eng", "").MustBuild()
+	require.Equal(t, flows.SessionStatusWaiting, waiting.Status())
+	assert.Equal(t, waiting.Runs()[0], models.CurrentRun(waiting))
+
+	// and an ended session isn't in one
+	sprint, err := waiting.Resume(ctx, resumes.NewMsg(events.NewMsgReceived(core.NewMsgIn("", nil, "hello", nil, "", nil), "", "")))
+	require.NoError(t, err)
+	ended, _, err := test.MakeRequests(ctx, waiting, sprint)
+	require.NoError(t, err)
+	require.Equal(t, flows.SessionStatusCompleted, ended.Status())
+	assert.Nil(t, models.CurrentRun(ended))
 }

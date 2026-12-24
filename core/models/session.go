@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -22,6 +23,7 @@ import (
 type SessionStatus string
 
 const (
+	SessionStatusSuspended   SessionStatus = "S" // suspended mid-sprint at a service request
 	SessionStatusWaiting     SessionStatus = "W"
 	SessionStatusCompleted   SessionStatus = "C"
 	SessionStatusExpired     SessionStatus = "X"
@@ -30,6 +32,7 @@ const (
 )
 
 var sessionStatusMap = map[flows.SessionStatus]SessionStatus{
+	flows.SessionStatusSuspended:   SessionStatusSuspended,
 	flows.SessionStatusWaiting:     SessionStatusWaiting,
 	flows.SessionStatusCompleted:   SessionStatusCompleted,
 	flows.SessionStatusFailed:      SessionStatusFailed,
@@ -49,6 +52,7 @@ type Session struct {
 	Output          []byte
 	CreatedOn       time.Time
 	EndedOn         *time.Time
+	SuspendedOn     *time.Time
 }
 
 // NewSession creates a db session from the passed in engine session
@@ -66,20 +70,58 @@ func NewSession(oa *OrgAssets, fs flows.Session, sprint flows.Sprint, call *Call
 		s.CallUUID = call.UUID()
 	}
 
-	if s.Status != SessionStatusWaiting {
-		now := time.Now()
+	s.setTimes()
+	s.CurrentFlowUUID = currentFlowUUID(fs)
+
+	return s
+}
+
+// sets when the session ended or suspended at a service request from its status
+func (s *Session) setTimes() {
+	now := time.Now()
+	s.EndedOn, s.SuspendedOn = nil, nil
+
+	switch s.Status {
+	case SessionStatusWaiting:
+	case SessionStatusSuspended:
+		s.SuspendedOn = &now
+	default:
 		s.EndedOn = &now
 	}
+}
 
-	for _, r := range fs.Runs() {
-		// if this run is waiting, save it as the current flow
-		if r.Status() == core.RunStatusWaiting && r.Flow() != nil {
-			s.CurrentFlowUUID = r.FlowReference().UUID
-			break
+// CurrentRun gets the run a session is waiting in or, if it's suspended at a service request, the run making it
+func CurrentRun(fs flows.Session) flows.Run {
+	var current flows.Run
+
+	switch fs.Status() {
+	case flows.SessionStatusWaiting:
+		for _, r := range fs.Runs() {
+			if r.Status() == core.RunStatusWaiting {
+				current = r
+				break
+			}
+		}
+	case flows.SessionStatusSuspended:
+		// runs are in the order they were started, so the last active one is the innermost
+		for _, r := range fs.Runs() {
+			if r.Status() == core.RunStatusActive {
+				current = r
+			}
 		}
 	}
 
-	return s
+	if current == nil || current.Flow() == nil {
+		return nil
+	}
+	return current
+}
+
+func currentFlowUUID(fs flows.Session) assets.FlowUUID {
+	if r := CurrentRun(fs); r != nil {
+		return r.FlowReference().UUID
+	}
+	return ""
 }
 
 // EngineSession creates a flow session for the passed in session object
@@ -105,7 +147,7 @@ func (s *Session) EngineSession(ctx context.Context, rt *runtime.Runtime, sa flo
 }
 
 const sqlUpdateSessionDB = `
-UPDATE flows_flowsession SET output = :output, status = :status, last_sprint_uuid = :last_sprint_uuid, ended_on = :ended_on, current_flow_uuid = :current_flow_uuid 
+UPDATE flows_flowsession SET output = :output, status = :status, last_sprint_uuid = :last_sprint_uuid, ended_on = :ended_on, suspended_on = :suspended_on, current_flow_uuid = :current_flow_uuid 
  WHERE uuid = :uuid`
 
 // Update updates the session based on the state passed in from our engine session, this also takes care of applying any event hooks
@@ -113,22 +155,8 @@ func (s *Session) Update(ctx context.Context, rt *runtime.Runtime, tx *sqlx.Tx, 
 	s.Output = jsonx.MustMarshal(fs)
 	s.Status = sessionStatusMap[fs.Status()]
 	s.LastSprintUUID = sprint.UUID()
-
-	if s.Status != SessionStatusWaiting {
-		now := time.Now()
-		s.EndedOn = &now
-	}
-
-	// run through our runs to figure out our current flow
-	s.CurrentFlowUUID = ""
-
-	for _, r := range fs.Runs() {
-		// if this run is waiting, save it as the current flow
-		if r.Status() == core.RunStatusWaiting && r.Flow() != nil {
-			s.CurrentFlowUUID = r.FlowReference().UUID
-			break
-		}
-	}
+	s.setTimes()
+	s.CurrentFlowUUID = currentFlowUUID(fs)
 
 	dbs := &dbSession{
 		UUID:            s.UUID,
@@ -141,6 +169,7 @@ func (s *Session) Update(ctx context.Context, rt *runtime.Runtime, tx *sqlx.Tx, 
 		Output:          null.String(s.Output),
 		CreatedOn:       s.CreatedOn,
 		EndedOn:         s.EndedOn,
+		SuspendedOn:     s.SuspendedOn,
 	}
 
 	// write our new session state to the db
@@ -171,26 +200,84 @@ func IsCurrentSession(ctx context.Context, db DBorTx, contactID ContactID, sessi
 }
 
 const sqlSelectSessionByUUID = `
-SELECT uuid, contact_uuid, session_type, status, last_sprint_uuid, current_flow_uuid, output, created_on, ended_on, call_uuid
+SELECT uuid, contact_uuid, session_type, status, last_sprint_uuid, current_flow_uuid, output, created_on, ended_on, suspended_on, call_uuid
   FROM flows_flowsession fs
  WHERE uuid = $1`
 
+// GetSessionStatus returns the status of the given session, or an empty status if it doesn't exist, and if it's
+// suspended at a service request, when it suspended
+func GetSessionStatus(ctx context.Context, db DBorTx, uuid core.SessionUUID) (SessionStatus, *time.Time, error) {
+	var row struct {
+		Status      SessionStatus `db:"status"`
+		SuspendedOn *time.Time    `db:"suspended_on"`
+	}
+	err := db.GetContext(ctx, &row, `SELECT status, suspended_on FROM flows_flowsession WHERE uuid = $1`, uuid)
+	if err == sql.ErrNoRows {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, fmt.Errorf("error selecting status of session %s: %w", uuid, err)
+	}
+	return row.Status, row.SuspendedOn, nil
+}
+
 // GetContactWaitingSession returns the waiting session for the passed in contact if any.
 func GetContactWaitingSession(ctx context.Context, rt *runtime.Runtime, oa *OrgAssets, mc *Contact) (*Session, error) {
+	return getContactSession(ctx, rt, mc, func(s SessionStatus) bool { return s == SessionStatusWaiting })
+}
+
+// GetContactSuspendedSession returns the session the passed in contact is in if it's suspended at a service request.
+func GetContactSuspendedSession(ctx context.Context, rt *runtime.Runtime, oa *OrgAssets, mc *Contact) (*Session, error) {
+	return getContactSession(ctx, rt, mc, func(s SessionStatus) bool { return s == SessionStatusSuspended })
+}
+
+// GetContactSessionIfSuspended returns the given session of the passed in contact if it's suspended at a service
+// request
+func GetContactSessionIfSuspended(ctx context.Context, rt *runtime.Runtime, mc *Contact, uuid core.SessionUUID) (*Session, error) {
+	session, err := getSession(ctx, rt, uuid)
+	if err != nil || session == nil || session.ContactUUID != mc.UUID() || session.Status != SessionStatusSuspended {
+		return nil, err
+	}
+	return session, nil
+}
+
+// gets the contact's current session if its status is one the given function accepts
+func getContactSession(ctx context.Context, rt *runtime.Runtime, mc *Contact, accepts func(SessionStatus) bool) (*Session, error) {
 	uuid := mc.CurrentSessionUUID()
 	if uuid == "" {
 		return nil, nil
 	}
 
-	rows, err := rt.DB.QueryxContext(ctx, sqlSelectSessionByUUID, mc.CurrentSessionUUID())
+	session, err := getSession(ctx, rt, uuid)
+	if err != nil {
+		return nil, err
+	}
+
+	// shouldn't end up with a contact referencing a session that no longer exists or isn't theirs...
+	if session == nil {
+		slog.Error("contact current session no longer exists", "session", uuid, "contact", mc.UUID())
+		return nil, nil
+	}
+	if session.ContactUUID != mc.UUID() {
+		slog.Error("session is not a session of the contact", "session", uuid, "contact", mc.UUID())
+		return nil, nil
+	}
+	if !accepts(session.Status) {
+		return nil, nil
+	}
+
+	return session, nil
+}
+
+// gets the given session, or nil if it doesn't exist
+func getSession(ctx context.Context, rt *runtime.Runtime, uuid core.SessionUUID) (*Session, error) {
+	rows, err := rt.DB.QueryxContext(ctx, sqlSelectSessionByUUID, uuid)
 	if err != nil {
 		return nil, fmt.Errorf("error selecting session %s: %w", uuid, err)
 	}
 	defer rows.Close()
 
-	// shouldn't end up with a contact referencing a session that no longer exists...
 	if !rows.Next() {
-		slog.Error("contact current session no longer exists", "session", uuid, "contact", mc.UUID())
 		return nil, nil
 	}
 
@@ -198,12 +285,6 @@ func GetContactWaitingSession(ctx context.Context, rt *runtime.Runtime, oa *OrgA
 	dbs := &dbSession{}
 	if err := rows.StructScan(dbs); err != nil {
 		return nil, fmt.Errorf("error scanning session: %w", err)
-	}
-
-	// ignore and log if this session somehow isn't for this contact or isn't waiting
-	if dbs.ContactUUID != mc.UUID() || dbs.Status != SessionStatusWaiting {
-		slog.Error("session is not a waiting session for the contact", "session", uuid, "contact", mc.UUID())
-		return nil, nil
 	}
 
 	return &Session{
@@ -217,13 +298,17 @@ func GetContactWaitingSession(ctx context.Context, rt *runtime.Runtime, oa *OrgA
 		Output:          []byte(dbs.Output),
 		CreatedOn:       dbs.CreatedOn,
 		EndedOn:         dbs.EndedOn,
+		SuspendedOn:     dbs.SuspendedOn,
 	}, nil
 }
 
+// the old status is read from a locked subquery as RETURNING only sees the updated row
 const sqlInterruptSessions = `
-UPDATE flows_flowsession
-   SET status = $2, ended_on = NOW(), current_flow_uuid = NULL
- WHERE uuid = ANY($1) AND status = 'W'`
+UPDATE flows_flowsession s
+   SET status = $2, ended_on = NOW(), suspended_on = NULL, current_flow_uuid = NULL
+  FROM (SELECT uuid, status FROM flows_flowsession WHERE uuid = ANY($1) AND status IN ('S', 'W') FOR UPDATE) o
+ WHERE s.uuid = o.uuid
+RETURNING s.uuid, o.status`
 
 // the old status is read from a locked subquery as RETURNING only sees the updated row
 const sqlInterruptSessionRuns = `
@@ -238,46 +323,66 @@ UPDATE contacts_contact
    SET current_session_uuid = NULL, current_flow_uuid = NULL
  WHERE id = ANY($1) AND current_session_uuid = ANY($2)`
 
-// InterruptContacts interrupts the waiting sessions for the given contacts. It's on the caller to only call this for
-// contacts that have waiting sessions and to ensure they are batched appropriately. Returns by contact the tally amounts
+// InterruptContacts interrupts the waiting or suspended sessions for the given contacts. It's on the caller to only call
+// this for contacts that have such sessions and to ensure they are batched appropriately. Returns by contact the tally amounts
 // which remove the exited runs from the nodes they were at and move them to their new status, to be incremented once the
-// transaction is committed.
-func InterruptContacts(ctx context.Context, tx *sqlx.Tx, contacts []*Contact, status flows.SessionStatus) (map[ContactID]map[string]int64, error) {
+// transaction is committed, and the contacts whose sessions were suspended at a service request.
+func InterruptContacts(ctx context.Context, tx *sqlx.Tx, contacts []*Contact, status flows.SessionStatus) (map[ContactID]map[string]int64, map[ContactID]bool, error) {
 	dbStatus := sessionStatusMap[status]
 	runStatus := RunStatus(dbStatus) // session status codes are subset of run status codes
 
 	sessionUUIDs := make([]core.SessionUUID, len(contacts))
 	contactIDs := make([]ContactID, len(contacts))
+	bySession := make(map[core.SessionUUID]ContactID, len(contacts))
 	for i, c := range contacts {
 		sessionUUIDs[i] = c.CurrentSessionUUID()
 		contactIDs[i] = c.ID()
+		bySession[c.CurrentSessionUUID()] = c.ID()
 
 		c.currentSessionUUID = ""
 		c.currentFlowUUID = ""
 	}
 
 	// first update the sessions themselves
-	if _, err := tx.ExecContext(ctx, sqlInterruptSessions, pq.Array(sessionUUIDs), dbStatus); err != nil {
-		return nil, fmt.Errorf("error exiting sessions: %w", err)
+	rows, err := tx.QueryContext(ctx, sqlInterruptSessions, pq.Array(sessionUUIDs), dbStatus)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error exiting sessions: %w", err)
 	}
+	defer rows.Close()
+
+	suspended := make(map[ContactID]bool)
+	for rows.Next() {
+		var sessionUUID core.SessionUUID
+		var oldStatus SessionStatus
+		if err := rows.Scan(&sessionUUID, &oldStatus); err != nil {
+			return nil, nil, fmt.Errorf("error scanning exited session: %w", err)
+		}
+		if oldStatus == SessionStatusSuspended {
+			suspended[bySession[sessionUUID]] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("error reading exited sessions: %w", err)
+	}
+	rows.Close()
 
 	// then the runs that belong to these sessions
 	tallies, err := exitSessionRuns(ctx, tx, sessionUUIDs, runStatus)
 	if err != nil {
-		return nil, fmt.Errorf("error exiting session runs: %w", err)
+		return nil, nil, fmt.Errorf("error exiting session runs: %w", err)
 	}
 
 	// then the contacts from each session
 	if _, err := tx.ExecContext(ctx, sqlInterruptSessionContacts, pq.Array(contactIDs), pq.Array(sessionUUIDs)); err != nil {
-		return nil, fmt.Errorf("error updating interrupted contacts: %w", err)
+		return nil, nil, fmt.Errorf("error updating interrupted contacts: %w", err)
 	}
 
 	// finally any session related fires for these contacts
 	if _, err := DeleteSessionFires(ctx, tx, contactIDs, true); err != nil {
-		return nil, fmt.Errorf("error deleting session contact fires: %w", err)
+		return nil, nil, fmt.Errorf("error deleting session contact fires: %w", err)
 	}
 
-	return tallies, nil
+	return tallies, suspended, nil
 }
 
 // exitSessionRuns exits the active and waiting runs of the given sessions, returning by contact the tally amounts which
@@ -356,12 +461,13 @@ type dbSession struct {
 	Output          null.String      `db:"output"`
 	CreatedOn       time.Time        `db:"created_on"`
 	EndedOn         *time.Time       `db:"ended_on"`
+	SuspendedOn     *time.Time       `db:"suspended_on"`
 }
 
 const sqlInsertSessionDB = `
 INSERT INTO
-	flows_flowsession( uuid,  contact_uuid,  session_type,  status,  last_sprint_uuid,  current_flow_uuid,  output,  created_on,  ended_on,  call_uuid)
-               VALUES(:uuid, :contact_uuid, :session_type, :status, :last_sprint_uuid, :current_flow_uuid, :output, :created_on, :ended_on, :call_uuid)`
+	flows_flowsession( uuid,  contact_uuid,  session_type,  status,  last_sprint_uuid,  current_flow_uuid,  output,  created_on,  ended_on,  suspended_on,  call_uuid)
+               VALUES(:uuid, :contact_uuid, :session_type, :status, :last_sprint_uuid, :current_flow_uuid, :output, :created_on, :ended_on, :suspended_on, :call_uuid)`
 
 func insertDatabaseSessions(ctx context.Context, tx *sqlx.Tx, sessions []*Session) error {
 	dbss := make([]*dbSession, len(sessions))
@@ -377,6 +483,7 @@ func insertDatabaseSessions(ctx context.Context, tx *sqlx.Tx, sessions []*Sessio
 			Output:          null.String(s.Output),
 			CreatedOn:       s.CreatedOn,
 			EndedOn:         s.EndedOn,
+			SuspendedOn:     s.SuspendedOn,
 		}
 	}
 

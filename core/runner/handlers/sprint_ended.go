@@ -37,7 +37,7 @@ func handleSprintEnded(ctx context.Context, rt *runtime.Runtime, oa *models.OrgA
 	if amounts := models.FlowNodeTallies(scene.Session.Runs(), scene.PriorRunNodes); len(amounts) > 0 {
 		scene.AttachPostCommitHook(hooks.IncrementTallies, amounts)
 	}
-	if amounts := models.FlowStatusTallies(scene.Session.Runs(), scene.PriorRunStatuses); len(amounts) > 0 {
+	if amounts := models.FlowRunTallies(scene.Session.Runs(), scene.PriorRunStatuses); len(amounts) > 0 {
 		scene.AttachPostCommitHook(hooks.IncrementTallies, amounts)
 	}
 
@@ -84,22 +84,21 @@ func handleSprintEnded(ctx context.Context, rt *runtime.Runtime, oa *models.OrgA
 		scene.AttachPreCommitHook(hooks.UpdateRuns, updateRuns)
 	}
 
+	// a session suspended at a service request is still the contact's current session, but its sprint hasn't ended
 	sessionIsWaiting := scene.Session.Status() == flows.SessionStatusWaiting
+	sessionIsSuspended := scene.Session.Status() == flows.SessionStatusSuspended
 	currentFlowChanged := false
 
-	// get flow that contact is now waiting in
+	// get flow that contact is now waiting in, or suspended in
 	var waitingFlow *models.Flow
-	for _, run := range scene.Session.Runs() {
-		if run.Status() == core.RunStatusWaiting {
-			waitingFlow = run.Flow().Asset().(*models.Flow)
-			break
-		}
+	if run := models.CurrentRun(scene.Session); run != nil {
+		waitingFlow = run.Flow().Asset().(*models.Flow)
 	}
 
 	// if we're in a flow type that can wait, then contact current flow has potentially changed
 	if scene.Session.Type() != flows.FlowTypeMessagingBackground {
 		var waitingSessionUUID core.SessionUUID
-		if sessionIsWaiting {
+		if sessionIsWaiting || sessionIsSuspended {
 			waitingSessionUUID = scene.Session.UUID()
 		}
 
@@ -130,8 +129,12 @@ func handleSprintEnded(ctx context.Context, rt *runtime.Runtime, oa *models.OrgA
 		scene.AttachPostCommitHook(hooks.IndexContacts, event)
 	}
 
-	if scene.DBCall != nil {
-		if scene.Session.Status() != flows.SessionStatusWaiting {
+	if sessionIsSuspended {
+		scene.AttachPostCommitHook(hooks.QueueServiceRequests, scene.Session.PendingRequest())
+	}
+
+	if scene.DBCall != nil && !sessionIsSuspended {
+		if !sessionIsWaiting {
 			scene.AttachPreCommitHook(hooks.UpdateCallStatus, models.CallStatusCompleted)
 		} else if scene.Sprint.IsInitial() {
 			scene.AttachPreCommitHook(hooks.UpdateCallStatus, models.CallStatusInProgress)
@@ -139,27 +142,9 @@ func handleSprintEnded(ctx context.Context, rt *runtime.Runtime, oa *models.OrgA
 	}
 
 	if scene.Session.Status() != flows.SessionStatusFailed {
-		newFires, timeout := calculateFires(oa, scene.ContactID(), scene.Session, scene.Sprint, scene.Sprint.IsInitial())
+		newFires, delFires, timeout := sprintFires(oa, scene)
 
 		scene.WaitTimeout = timeout // used by post commit hooks
-
-		delFires := hooks.DeleteFiresNone
-		if scene.Sprint.IsInitial() {
-			// we've started a new session
-			if sessionIsWaiting {
-				// and reached a wait
-				delFires = hooks.DeleteFiresAll // TODO are we over-deleting fires for new waiting sessions?
-			}
-		} else {
-			// we've resumed an existing session
-			if sessionIsWaiting {
-				// and hit another wait
-				delFires = hooks.DeleteFiresWaits
-			} else {
-				// and completed
-				delFires = hooks.DeleteFiresAll
-			}
-		}
 
 		scene.AttachPreCommitHook(hooks.InsertContactFires, hooks.FiresSet{Create: newFires, Delete: delFires})
 		scene.AttachPreCommitHook(hooks.InsertFlowStats, event)
@@ -169,6 +154,37 @@ func handleSprintEnded(ctx context.Context, rt *runtime.Runtime, oa *models.OrgA
 		scene.AttachPostCommitHook(hooks.PublishFlowActivity, event)
 	}
 	return nil
+}
+
+// sprintFires works out the fires to create and delete for the given scene's sprint, and any wait timeout to pass to
+// courier
+func sprintFires(oa *models.OrgAssets, scene *runner.Scene) ([]*models.ContactFire, hooks.DeleteFires, time.Duration) {
+	initial := scene.Sprint.IsInitial()
+
+	switch scene.Session.Status() {
+	case flows.SessionStatusSuspended:
+		// the sprint carries on once its service request is responded to, so the only fires done with are those of the
+		// wait it was resumed from, if any. A new session gets its expiration now rather than at its first wait, so that
+		// it ends even if its response is lost.
+		if initial {
+			return []*models.ContactFire{sessionExpirationFire(oa, scene.ContactID(), scene.Session)}, hooks.DeleteFiresNone, 0
+		}
+		return nil, hooks.DeleteFiresWaits, 0
+
+	case flows.SessionStatusWaiting:
+		newFires, timeout := calculateFires(oa, scene.ContactID(), scene.Session, scene.Sprint, initial)
+		if initial {
+			return newFires, hooks.DeleteFiresAll, timeout // TODO are we over-deleting fires for new waiting sessions?
+		}
+		return newFires, hooks.DeleteFiresWaits, timeout
+
+	default:
+		newFires, timeout := calculateFires(oa, scene.ContactID(), scene.Session, scene.Sprint, initial)
+		if initial {
+			return newFires, hooks.DeleteFiresNone, timeout
+		}
+		return newFires, hooks.DeleteFiresAll, timeout
+	}
 }
 
 // segmentTallies gets the tally amounts which count the flow segments taken in the given sprint
@@ -212,13 +228,17 @@ func calculateFires(oa *models.OrgAssets, contactID models.ContactID, session fl
 		fires = append(fires, models.NewFireForSession(oa.OrgID(), contactID, session.UUID(), sprint.UUID(), models.ContactFireTypeWaitExpiration, *waitExpiresOn))
 	}
 	if initial && session.Status() == flows.SessionStatusWaiting {
-		// session expiration time is the creation time + 30 days + random time between 0 and 24 hours
-		sessionExpiresOn := session.CreatedOn().Add(SessionExpires).Add(time.Duration(random.IntN(86_400)) * time.Second)
-
-		fires = append(fires, models.NewFireForSession(oa.OrgID(), contactID, session.UUID(), "", models.ContactFireTypeSessionExpiration, sessionExpiresOn))
+		fires = append(fires, sessionExpirationFire(oa, contactID, session))
 	}
 
 	return fires, timeout
+}
+
+// session expiration time is the creation time + 30 days + random time between 0 and 24 hours
+func sessionExpirationFire(oa *models.OrgAssets, contactID models.ContactID, session flows.Session) *models.ContactFire {
+	expiresOn := session.CreatedOn().Add(SessionExpires).Add(time.Duration(random.IntN(86_400)) * time.Second)
+
+	return models.NewFireForSession(oa.OrgID(), contactID, session.UUID(), "", models.ContactFireTypeSessionExpiration, expiresOn)
 }
 
 // looks thru sprint events to figure out if we have a wait on this session and if so what is its expiration and timeout

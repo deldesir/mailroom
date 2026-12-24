@@ -14,6 +14,7 @@ import (
 	"github.com/nyaruka/goflow/excellent/tools"
 	"github.com/nyaruka/goflow/excellent/types"
 	"github.com/nyaruka/goflow/flows"
+	"github.com/nyaruka/goflow/flows/engine"
 	"github.com/nyaruka/goflow/flows/resumes"
 	"github.com/nyaruka/goflow/flows/triggers"
 	"github.com/nyaruka/mailroom/v26/core/goflow"
@@ -116,13 +117,13 @@ func handleSimulationEvents(ctx context.Context, db models.DBorTx, oa *models.Or
 func handleStart(ctx context.Context, rt *runtime.Runtime, r *startRequest) (any, int, error) {
 	oa, err := models.GetOrgAssets(ctx, rt, r.OrgID)
 	if err != nil {
-		return nil, http.StatusBadRequest, fmt.Errorf("error loading org assets: %w", err)
+		return nil, 0, fmt.Errorf("error loading org assets: %w", err)
 	}
 
 	// create clone of assets for simulation
 	oa, err = oa.CloneForSimulation(ctx, rt, r.channels())
 	if err != nil {
-		return nil, http.StatusBadRequest, fmt.Errorf("unable to clone org: %w", err)
+		return nil, 0, fmt.Errorf("unable to clone org: %w", err)
 	}
 
 	contact, err := r.Contact.Unmarshal(oa.SessionAssets(), assets.IgnoreMissing)
@@ -149,6 +150,9 @@ func triggerFlow(ctx context.Context, rt *runtime.Runtime, oa *models.OrgAssets,
 	session, sprint, err := goflow.Simulator(ctx, rt).NewSession(ctx, oa.SessionAssets(), oa.Env(), contact, trigger, call)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error starting session: %w", err)
+	}
+	if sprint, err = engine.MakeRequests(ctx, session, sprint); err != nil {
+		return nil, 0, fmt.Errorf("error making service requests: %w", err)
 	}
 
 	err = handleSimulationEvents(ctx, rt.DB, oa, sprint.Events())
@@ -178,13 +182,13 @@ type resumeRequest struct {
 func handleResume(ctx context.Context, rt *runtime.Runtime, r *resumeRequest) (any, int, error) {
 	oa, err := models.GetOrgAssets(ctx, rt, r.OrgID)
 	if err != nil {
-		return nil, http.StatusBadRequest, fmt.Errorf("error loading org assets: %w", err)
+		return nil, 0, fmt.Errorf("error loading org assets: %w", err)
 	}
 
 	// create clone of assets for simulation
 	oa, err = oa.CloneForSimulation(ctx, rt, r.channels())
 	if err != nil {
-		return nil, http.StatusBadRequest, err
+		return nil, 0, fmt.Errorf("unable to clone org: %w", err)
 	}
 
 	contact, err := r.Contact.Unmarshal(oa.SessionAssets(), assets.IgnoreMissing)
@@ -263,6 +267,9 @@ func handleResume(ctx context.Context, rt *runtime.Runtime, r *resumeRequest) (a
 	sprint, err := session.Resume(ctx, resume)
 	if err != nil {
 		return nil, 0, err
+	}
+	if sprint, err = engine.MakeRequests(ctx, session, sprint); err != nil {
+		return nil, 0, fmt.Errorf("error making service requests: %w", err)
 	}
 
 	err = handleSimulationEvents(ctx, rt.DB, oa, sprint.Events())

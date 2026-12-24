@@ -12,7 +12,8 @@
 # Upstream tests that can only mean something with the services on are skipped by name:
 #   - bodies that drive Elasticsearch, DynamoDB or S3 directly (rt.ES.Client, rt.Dynamo.History, rt.S3.Client ...)
 #     rather than through the runtime's gates: TestDeindexContacts, TestPruneContacts,
-#     TestResolveRecipientsIndexesExcludedCreatedContacts, TestDeindex, TestIndexContactsCurrentFlow,
+#     TestResolveRecipientsIndexesExcludedCreatedContacts, TestResolveRecipientsIndexesTruncatedCreatedContacts,
+#     TestDeindex, TestIndexContactsCurrentFlow,
 #     TestResendClearsPreviousStatus. With the
 #     services off they dereference nil, and the panic takes the rest of the package's tests down with it.
 #   - TestGetContactUUIDsForQuery: one case asserts that a contact created after indexing is invisible to an OR
@@ -27,7 +28,7 @@ export MAILROOM_TEST_NANORP=1
 status=0
 
 go test -count=1 \
-	-skip '^TestDeindexContacts$|^TestPruneContacts$|^TestResolveRecipientsIndexesExcludedCreatedContacts$|^TestDeindex$|^TestIndexContactsCurrentFlow$|^TestGetContactUUIDsForQuery$' \
+	-skip '^TestDeindexContacts$|^TestPruneContacts$|^TestResolveRecipientsIndexesExcludedCreatedContacts$|^TestResolveRecipientsIndexesTruncatedCreatedContacts$|^TestDeindex$|^TestIndexContactsCurrentFlow$|^TestGetContactUUIDsForQuery$' \
 	./core/search/... ./web/contact/... ./runtime/... ./cmd/... ./core/knowledge/... || status=1
 
 go test -count=1 \
@@ -41,6 +42,6 @@ go test -count=1 \
 # a scan promises no order, and the data those tests hold was found the same item for item. Eight more assert on
 # search or on S3 beyond the helpers' guards, which stay off in this mode; they are skipped by name here.
 MAILROOM_TEST_STORE=1 go test -count=1 \
-	-skip '^TestDeindexContacts$|^TestPruneContacts$|^TestResolveRecipientsIndexesExcludedCreatedContacts$|^TestIndexContactsCurrentFlow$|^TestGetContactUUIDsForQuery$|^TestBroadcastWithLock$|^TestCampaigns$|^TestContactEmailChanged$|^TestContactFieldChanged$|^TestContactGroupsChanged$|^TestContactImports$|^TestContactNameChanged$|^TestContactURNsChanged$|^TestInputLabelsAdded$|^TestMsgReceived$|^TestMsgReceivedTicket$|^TestTicketReopen$|^TestWebhookCalled$|^TestStoreAttachment$|^TestSearch$|^TestContactImportsIndexing$|^TestTicketClosedIndexesContact$|^TestSendBroadcastToURNsIndexesCreatedContacts$|^TestDeindexDeletedOrgsCron$|^TestMsgReceivedNewURN$|^TestVonageIVR$|^TestContactSearchPostgres$|^TestElasticOff$|^TestEmbedPassagesBadIndexes$|^TestIndex$|^TestIndexKnowledge$|^TestIndexKnowledgeHelpdesk$|^TestRetryKnowledgeIndexing$|^TestSearchMessages$|^TestSearchMessagesPostgres$|^TestSetIndexing$|^TestTicketOpenedIndexesContact$|^TestConfigParse$|^TestLoadConfigServiceOff$|^TestTicketReopened$|^TestDeindex$|^TestMsgCreated$|^TestMsgCreatedTicketReply$|^TestTicketOpened$' \
+	-skip '^TestDeindexContacts$|^TestPruneContacts$|^TestResolveRecipientsIndexesExcludedCreatedContacts$|^TestResolveRecipientsIndexesTruncatedCreatedContacts$|^TestIndexContactsCurrentFlow$|^TestGetContactUUIDsForQuery$|^TestBroadcastWithLock$|^TestCampaigns$|^TestContactEmailChanged$|^TestContactFieldChanged$|^TestContactGroupsChanged$|^TestContactImports$|^TestContactNameChanged$|^TestContactURNsChanged$|^TestInputLabelsAdded$|^TestMsgReceived$|^TestMsgReceivedTicket$|^TestTicketReopen$|^TestWebhookCalled$|^TestStoreAttachment$|^TestSearch$|^TestContactImportsIndexing$|^TestTicketClosedIndexesContact$|^TestSendBroadcastToURNsIndexesCreatedContacts$|^TestDeindexDeletedOrgsCron$|^TestMsgReceivedNewURN$|^TestVonageIVR$|^TestContactSearchPostgres$|^TestElasticOff$|^TestEmbedPassagesBadIndexes$|^TestIndex$|^TestIndexKnowledge$|^TestIndexKnowledgeHelpdesk$|^TestRetryKnowledgeIndexing$|^TestSearchMessages$|^TestSearchMessagesPostgres$|^TestSetIndexing$|^TestTicketOpenedIndexesContact$|^TestConfigParse$|^TestLoadConfigServiceOff$|^TestTicketReopened$|^TestDeindex$|^TestMsgCreated$|^TestMsgCreatedTicketReply$|^TestTicketOpened$' \
 	./... || status=1
 exit $status

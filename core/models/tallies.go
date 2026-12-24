@@ -58,7 +58,8 @@ var tallyRetention = map[tallyOwner]map[string]time.Duration{
 		TallyLLMs + "/":           90 * 24 * time.Hour,
 	},
 	tallyOwnerFlow: {
-		flowMsgsInDateScope: 400 * 24 * time.Hour,
+		flowMsgsInDateScope + "@":  400 * 24 * time.Hour,
+		flowRunsStartedScope + "@": 400 * 24 * time.Hour,
 	},
 	tallyOwnerChannel: {
 		"": 400 * 24 * time.Hour, // e.g. text:in@2026-11-03
@@ -68,8 +69,12 @@ var tallyRetention = map[tallyOwner]map[string]time.Duration{
 	},
 }
 
-// flowMsgsInDateScope prefixes the daily counts of incoming messages handled by a flow, e.g. msgsin:date:2026-11-03
-const flowMsgsInDateScope = "msgsin:date:"
+// flowMsgsInDateScope is the daily count of incoming messages handled by a flow, e.g. msgsin:date@2026-11-03
+const flowMsgsInDateScope = "msgsin:date"
+
+// flowRunsStartedScope is the daily count of runs started in a flow, e.g. runs:started@2026-11-03. Each run is counted
+// once, on the day it started, whatever happens to it later.
+const flowRunsStartedScope = "runs:started"
 
 // TallyField returns the field of the tally of the given scope for the given org, which if day isn't zero is the daily
 // tally for its UTC day. Panics if the scope contains @ as it's reserved for separating the day.
@@ -125,8 +130,8 @@ func FlowStatusTallyScope(status RunStatus) string {
 func FlowMsgsInTallies(flowID FlowID, t time.Time) map[string]int64 {
 	t = t.UTC()
 	return map[string]int64{
-		FlowTallyField(flowID, fmt.Sprintf("msgsin:hour:%d", t.Hour())):     1,
-		FlowTallyField(flowID, flowMsgsInDateScope+t.Format(time.DateOnly)): 1,
+		FlowTallyField(flowID, fmt.Sprintf("msgsin:hour:%d", t.Hour())): 1,
+		FlowTallyField(flowID, datedTallyScope(flowMsgsInDateScope, t)): 1,
 	}
 }
 
@@ -169,13 +174,10 @@ func tallyRetentionFor(owner tallyOwner, scope string) time.Duration {
 	return tallyRetention[owner][longest]
 }
 
-// tallyDaySeparator is what precedes the day which a daily tally scope ends with, by owner type
-var tallyDaySeparator = map[tallyOwner]string{tallyOwnerOrg: "@", tallyOwnerFlow: ":", tallyOwnerChannel: "@", tallyOwnerArticle: "@"}
-
 // tallyDay returns the day which a daily tally scope ends with, or the given default if the scope isn't a daily one.
 // Expiries are counted from it so that they don't depend on when a tally happens to be written.
-func tallyDay(owner tallyOwner, scope string, def time.Time) time.Time {
-	if i := strings.LastIndex(scope, tallyDaySeparator[owner]); i >= 0 {
+func tallyDay(scope string, def time.Time) time.Time {
+	if i := strings.LastIndex(scope, "@"); i >= 0 {
 		if day, err := time.Parse(time.DateOnly, scope[i+1:]); err == nil {
 			return day
 		}
@@ -316,7 +318,7 @@ func (s *TallyStore) Write(ctx context.Context, id int64, amounts map[string]int
 
 		var expires sql.NullString
 		if retention := tallyRetentionFor(key.owner, key.scope); retention != 0 {
-			expiry := tallyDay(key.owner, key.scope, today).Add(retention)
+			expiry := tallyDay(key.scope, today).Add(retention)
 			if expiry.Before(today) {
 				continue // already past retention
 			}

@@ -77,7 +77,7 @@ func New(rt *runtime.Runtime, m *models.LLM, c *http.Client) (flows.ModelService
 	}, nil
 }
 
-func (s *service) Response(ctx context.Context, instructions, input string, maxTokens int) (*core.ModelResponse, error) {
+func (s *service) Generate(ctx context.Context, instructions, input string, maxTokens int) (*core.ModelResponse, error) {
 	resp, _, err := s.respond(ctx, instructions, input, maxTokens, false)
 	return resp, err
 }
@@ -112,6 +112,10 @@ func (s *service) respond(ctx context.Context, instructions, input string, maxTo
 	resp, err := s.client.Chat.Completions.New(ctx, params)
 	if err != nil {
 		return nil, nil, s.error(err, instructions, input)
+	}
+
+	if len(resp.Choices) == 0 {
+		return nil, nil, &ai.ServiceError{Message: "response has no choices", Code: ai.ErrorUnknown, Instructions: instructions, Input: input}
 	}
 
 	output := strings.TrimSpace(resp.Choices[0].Message.Content)

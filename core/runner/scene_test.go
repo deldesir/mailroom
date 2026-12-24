@@ -370,7 +370,8 @@ func TestBulkCommitPublishesNotifications(t *testing.T) {
 	scene.AttachPreCommitHook(hooks.InsertNotifications, models.NewTicketsOpenedNotification(oa.OrgID(), testdb.Admin.ID))
 	scene.AttachPreCommitHook(hooks.InsertNotifications, models.NewTicketsOpenedNotification(oa.OrgID(), testdb.Editor.ID))
 
-	require.NoError(t, runner.BulkCommit(ctx, rt, oa, []*runner.Scene{scene}))
+	_, err = runner.BulkCommit(ctx, rt, oa, []*runner.Scene{scene})
+	require.NoError(t, err)
 
 	// both notifications were persisted
 	assertdb.Query(t, rt.DB, `SELECT count(*) FROM notifications_notification WHERE notification_type = 'tickets:opened'`).Returns(2)
@@ -447,7 +448,8 @@ func TestBulkCommitPublishesTicketsChanged(t *testing.T) {
 	scenes, err := runner.CreateScenes(ctx, rt, oa, []models.ContactID{testdb.Bob.ID}, nil)
 	require.NoError(t, err)
 	require.NoError(t, scenes[0].ApplyModifier(ctx, rt, oa, modifiers.NewName("Robert"), testdb.Admin.ID, ""))
-	require.NoError(t, runner.BulkCommit(ctx, rt, oa, scenes))
+	_, err = runner.BulkCommit(ctx, rt, oa, scenes)
+	require.NoError(t, err)
 	assert.Empty(t, testsuite.CentrifugoHistory(t, rt, socket))
 
 	// opening tickets for two contacts in a single batch publishes a single tickets_changed
@@ -456,7 +458,8 @@ func TestBulkCommitPublishesTicketsChanged(t *testing.T) {
 	for _, scene := range scenes {
 		require.NoError(t, scene.ApplyModifier(ctx, rt, oa, modifiers.NewTicketOpen(topic, nil, ""), testdb.Admin.ID, ""))
 	}
-	require.NoError(t, runner.BulkCommit(ctx, rt, oa, scenes))
+	_, err = runner.BulkCommit(ctx, rt, oa, scenes)
+	require.NoError(t, err)
 
 	// naming both of the opened tickets
 	lastTicket := func(s *runner.Scene) core.TicketUUID {
@@ -511,6 +514,8 @@ func TestSessionFailedStart(t *testing.T) {
 
 	assertFlowStatusTallies(t, rt, ping.ID, map[models.RunStatus]int{"F": 125})
 	assertFlowStatusTallies(t, rt, pong.ID, map[models.RunStatus]int{"F": 125})
+	assertFlowRunsStartedTallies(t, rt, ping.ID, map[string]int{"2025-02-25": 125})
+	assertFlowRunsStartedTallies(t, rt, pong.ID, map[string]int{"2025-02-25": 125})
 
 	// check the contact
 	assertdb.Query(t, rt.DB, `SELECT current_session_uuid, current_flow_uuid FROM contacts_contact WHERE id = $1`, testdb.Ann.ID).Columns(map[string]any{
@@ -524,6 +529,9 @@ func TestFlowStats(t *testing.T) {
 	ctx, rt := testsuite.Runtime(t)
 	vc := rt.VK.Get()
 	defer vc.Close()
+
+	defer dates.SetNowFunc(time.Now)
+	dates.SetNowFunc(dates.NewSequentialNow(time.Date(2025, 2, 25, 16, 45, 0, 0, time.UTC), time.Second))
 
 	defer random.SetGenerator(random.DefaultGenerator)
 	random.SetGenerator(random.NewSeededGenerator(123))
@@ -542,6 +550,7 @@ func TestFlowStats(t *testing.T) {
 
 	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{"072b95b3-61c3-4e0e-8dd1-eb7481083f94": 3})
 	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"W": 3})
+	assertFlowRunsStartedTallies(t, rt, flow.ID, map[string]int{"2025-02-25": 3})
 	assertFlowSegmentTallies(t, rt, flow.ID, map[string]any{
 		"segment:X9LlNwU0TBKEJb74evCdRgcrlbNhw04OjdHrdIEIP5Q": 3,
 	})
@@ -562,6 +571,7 @@ func TestFlowStats(t *testing.T) {
 
 	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{"072b95b3-61c3-4e0e-8dd1-eb7481083f94": 1})
 	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 2, "W": 1})
+	assertFlowRunsStartedTallies(t, rt, flow.ID, map[string]int{"2025-02-25": 3})
 	assertFlowSegmentTallies(t, rt, flow.ID, map[string]any{
 		"segment:X9LlNwU0TBKEJb74evCdRgcrlbNhw04OjdHrdIEIP5Q": 3, // "what's your fav color" -> color split
 		"segment:wC_DujaaTIebxMOzdr2m0le1DTMrWkcmgt6YSMYe_24": 2, // color split :: Blue exit -> next node
@@ -577,6 +587,7 @@ func TestFlowStats(t *testing.T) {
 
 	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{"072b95b3-61c3-4e0e-8dd1-eb7481083f94": 1})
 	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 2, "W": 1})
+	assertFlowRunsStartedTallies(t, rt, flow.ID, map[string]int{"2025-02-25": 3})
 	assertFlowSegmentTallies(t, rt, flow.ID, map[string]any{
 		"segment:X9LlNwU0TBKEJb74evCdRgcrlbNhw04OjdHrdIEIP5Q": 3, // "what's your fav color" -> color split
 		"segment:wC_DujaaTIebxMOzdr2m0le1DTMrWkcmgt6YSMYe_24": 2, // color split :: Blue exit -> next node
@@ -619,18 +630,24 @@ func TestFlowStats(t *testing.T) {
 
 	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{})
 	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 3})
+	assertFlowRunsStartedTallies(t, rt, flow.ID, map[string]int{"2025-02-25": 3})
+
+	// a new session on a later day is counted on that day
+	dates.SetNowFunc(dates.NewSequentialNow(time.Date(2025, 2, 26, 9, 0, 0, 0, time.UTC), time.Second))
 
 	// a new session puts Ann on a node, and interrupting her takes her off it again
 	testsuite.StartSessions(t, rt, oa, []*testdb.Contact{testdb.Ann}, trig)
 
 	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{"072b95b3-61c3-4e0e-8dd1-eb7481083f94": 1})
 	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 3, "W": 1})
+	assertFlowRunsStartedTallies(t, rt, flow.ID, map[string]int{"2025-02-25": 3, "2025-02-26": 1})
 
 	_, _, err = runner.InterruptWithLock(ctx, rt, oa, []models.ContactID{testdb.Ann.ID}, nil, flows.SessionStatusInterrupted)
 	require.NoError(t, err)
 
 	assertFlowNodeTallies(t, rt, flow.ID, map[core.NodeUUID]int{})
 	assertFlowStatusTallies(t, rt, flow.ID, map[models.RunStatus]int{"C": 3, "I": 1})
+	assertFlowRunsStartedTallies(t, rt, flow.ID, map[string]int{"2025-02-25": 3, "2025-02-26": 1})
 }
 
 func TestResumeSession(t *testing.T) {
@@ -875,6 +892,22 @@ func assertFlowStatusTallies(t *testing.T, rt *runtime.Runtime, flowID models.Fl
 	assertdb.Query(t, rt.DB, `SELECT scope, count FROM flows_flowtally WHERE flow_id = $1 AND scope LIKE 'status:%'`, flowID).Map(expectedByScope)
 }
 
+// assertFlowRunsStartedTallies flushes tallies and asserts the flow's runs started tallies by day
+func assertFlowRunsStartedTallies(t *testing.T, rt *runtime.Runtime, flowID models.FlowID, expected map[string]int) {
+	vc := rt.VK.Get()
+	defer vc.Close()
+
+	_, err := rt.Tallies.Flush(t.Context(), vc, models.NewTallyStore(rt.DB, rt.Tallies.KeyBase()), 100)
+	require.NoError(t, err)
+
+	expectedByScope := make(map[string]any, len(expected))
+	for day, count := range expected {
+		expectedByScope["runs:started@"+day] = int64(count)
+	}
+
+	assertdb.Query(t, rt.DB, `SELECT scope, count FROM flows_flowtally WHERE flow_id = $1 AND scope LIKE 'runs:started@%'`, flowID).Map(expectedByScope)
+}
+
 func assertFlowResultCounts(t *testing.T, rt *runtime.Runtime, flowID models.FlowID, expected map[string]int) {
 	var counts []*models.FlowResultCount
 	err := rt.DB.Select(&counts, "SELECT flow_id, result, category, SUM(count) AS count FROM flows_flowresultcount WHERE flow_id = $1 GROUP BY flow_id, result, category", flowID)
@@ -886,4 +919,39 @@ func assertFlowResultCounts(t *testing.T, rt *runtime.Runtime, flowID models.Flo
 	}
 
 	assert.Equal(t, expected, actual)
+}
+
+func TestInterruptOnlyOnce(t *testing.T) {
+	ctx, rt := testsuite.Runtime(t)
+
+	testFlows := testdb.ImportFlows(t, rt, testdb.Org1, "testdata/session_test_flows.json")
+	flow := testFlows[0]
+
+	oa, err := models.GetOrgAssetsWithRefresh(ctx, rt, testdb.Org1.ID, models.RefreshFlows)
+	require.NoError(t, err)
+
+	trig := triggers.NewBuilder(flow.Reference()).Manual().Build()
+	waiting := testsuite.StartSessions(t, rt, oa, []*testdb.Contact{testdb.Bob}, trig)[0]
+
+	scenes, err := runner.CreateScenes(ctx, rt, oa, []models.ContactID{testdb.Bob.ID}, nil)
+	require.NoError(t, err)
+	scene := scenes[0]
+
+	// e.g. a message whose waiting session's flow is gone, which then matches a trigger for an interrupting flow
+	require.NoError(t, scene.InterruptWaiting(ctx, rt, oa, flows.SessionStatusFailed))
+	require.NoError(t, scene.StartSession(ctx, rt, oa, trig, true))
+
+	var runsEnded []*events.RunEnded
+	for _, e := range scene.Events() {
+		if re, ok := e.(*events.RunEnded); ok && re.RunUUID == waiting.Session.Runs()[0].UUID() {
+			runsEnded = append(runsEnded, re)
+		}
+	}
+	if assert.Len(t, runsEnded, 1) {
+		assert.Equal(t, core.RunStatusFailed, runsEnded[0].Status)
+	}
+
+	require.NoError(t, scene.Commit(ctx, rt, oa))
+
+	assertdb.Query(t, rt.DB, `SELECT status FROM flows_flowsession WHERE uuid = $1`, waiting.SessionUUID()).Returns("F")
 }
